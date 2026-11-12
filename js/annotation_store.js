@@ -28,6 +28,10 @@ window.egovExt = window.egovExt || {};
   ext.ANNOTATION_SYNC_BUDGET = 60 * 1024;
   ext.ANNOTATION_SYNC_MAX_ITEMS = 180;
 
+  /** chrome.storage.sync 全体（お気に入り・設定等を含む）のブラウザ上限 */
+  const CHROME_SYNC_TOTAL_BYTES = 102400;
+  const CHROME_SYNC_TOTAL_ITEMS = 512;
+
   /** メモの長さの上限（文字）。同期のときは1項目8KBに収まるよう短くする */
   ext.ANNOTATION_MEMO_MAX = Object.freeze({ local: 5000, sync: 500 });
 
@@ -45,6 +49,21 @@ window.egovExt = window.egovExt || {};
   const LAW_TITLES_MAX = 1000;
 
   const encoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+  const FORBIDDEN_LAW_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+  let annotationWriteQueue = Promise.resolve();
+  function withAnnotationLock(fn) {
+    const next = annotationWriteQueue.then(fn, fn);
+    annotationWriteQueue = next.catch(() => {});
+    return next;
+  }
+
+  let titleWriteQueue = Promise.resolve();
+  function withTitleLock(fn) {
+    const next = titleWriteQueue.then(fn, fn);
+    titleWriteQueue = next.catch(() => {});
+    return next;
+  }
 
   /**
    * 同期ストレージでの大きさ（キーの長さ＋値を JSON にした長さ。UTF-8 のバイト数で数える）
@@ -202,40 +221,48 @@ window.egovExt = window.egovExt || {};
    * @param {Object} ann
    * @returns {Promise<{ok: boolean, reason?: string}>}
    */
-  ext.saveAnnotation = async function(lawId, ann) {
-    try {
-      const mode = await ext.getAnnotationMode();
-      const invalid = validate(ann, mode);
-      if (invalid) return { ok: false, reason: invalid };
-      const value = Object.assign({}, ann, { u: Date.now() });
-      if (!value.a) value.a = value.u;
+  ext.saveAnnotation = function(lawId, ann) {
+    return withAnnotationLock(async () => {
+      try {
+        const mode = await ext.getAnnotationMode();
+        const invalid = validate(ann, mode);
+        if (invalid) return { ok: false, reason: invalid };
+        const value = Object.assign({}, ann, { u: Date.now() });
+        if (!value.a) value.a = value.u;
 
-      if (mode === 'local') {
-        const key = LOCAL_PREFIX + lawId;
-        const result = await chrome.storage.local.get(key);
-        const list = Array.isArray(result && result[key]) ? result[key] : [];
-        const index = list.findIndex(a => a.id === value.id);
-        if (index >= 0) list[index] = value;
-        else list.push(value);
-        await chrome.storage.local.set({ [key]: list });
+        if (mode === 'local') {
+          const key = LOCAL_PREFIX + lawId;
+          const result = await chrome.storage.local.get(key);
+          const list = Array.isArray(result && result[key]) ? result[key] : [];
+          const index = list.findIndex(a => a.id === value.id);
+          if (index >= 0) list[index] = value;
+          else list.push(value);
+          await chrome.storage.local.set({ [key]: list });
+          return { ok: true };
+        }
+
+        const key = syncKey(lawId, value.id);
+        const all = (await chrome.storage.sync.get(null)) || {};
+        const usage = await ext.getAnnotationSyncUsage(all);
+        const stored = stripId(value);
+        const before = all[key] ? byteSize(key, all[key]) : 0;
+        const after = byteSize(key, stored);
+        const allKeys = Object.keys(all);
+        const totalBytes = allKeys.reduce((sum, k) => sum + byteSize(k, all[k]), 0);
+        const totalItems = allKeys.length + (all[key] ? 0 : 1);
+        if (!all[key] && usage.items >= ext.ANNOTATION_SYNC_MAX_ITEMS) return { ok: false, reason: 'full' };
+        if (usage.bytes - before + after > ext.ANNOTATION_SYNC_BUDGET) return { ok: false, reason: 'full' };
+        if (totalItems > CHROME_SYNC_TOTAL_ITEMS || (totalBytes - before + after) > CHROME_SYNC_TOTAL_BYTES) {
+          return { ok: false, reason: 'full' };
+        }
+        await chrome.storage.sync.set({ [key]: stored });
         return { ok: true };
+      } catch (e) {
+        const quota = /quota/i.test(String(e && e.message));
+        (quota ? console.debug : console.error)('egov-ext: マーカー・メモの保存に失敗しました:', e);
+        return { ok: false, reason: quota ? 'quota' : 'error' };
       }
-
-      const key = syncKey(lawId, value.id);
-      const all = (await chrome.storage.sync.get(null)) || {};
-      const usage = await ext.getAnnotationSyncUsage(all);
-      const stored = stripId(value);
-      const before = all[key] ? byteSize(key, all[key]) : 0;
-      const after = byteSize(key, stored);
-      if (!all[key] && usage.items >= ext.ANNOTATION_SYNC_MAX_ITEMS) return { ok: false, reason: 'full' };
-      if (usage.bytes - before + after > ext.ANNOTATION_SYNC_BUDGET) return { ok: false, reason: 'full' };
-      await chrome.storage.sync.set({ [key]: stored });
-      return { ok: true };
-    } catch (e) {
-      const quota = /quota/i.test(String(e && e.message));
-      (quota ? console.debug : console.error)('egov-ext: マーカー・メモの保存に失敗しました:', e);
-      return { ok: false, reason: quota ? 'quota' : 'error' };
-    }
+    });
   };
 
   /**
@@ -244,35 +271,43 @@ window.egovExt = window.egovExt || {};
    * @param {string} id
    * @returns {Promise<{ok: boolean}>}
    */
-  ext.removeAnnotation = async function(lawId, id) {
-    try {
-      const mode = await ext.getAnnotationMode();
-      if (mode === 'local') {
-        const key = LOCAL_PREFIX + lawId;
-        const result = await chrome.storage.local.get(key);
-        const list = (Array.isArray(result && result[key]) ? result[key] : []).filter(a => a.id !== id);
-        if (list.length > 0) await chrome.storage.local.set({ [key]: list });
-        else await chrome.storage.local.remove(key);
-      } else {
-        await chrome.storage.sync.remove(syncKey(lawId, id));
+  ext.removeAnnotation = function(lawId, id) {
+    return withAnnotationLock(async () => {
+      try {
+        const mode = await ext.getAnnotationMode();
+        if (mode === 'local') {
+          const key = LOCAL_PREFIX + lawId;
+          const result = await chrome.storage.local.get(key);
+          const list = (Array.isArray(result && result[key]) ? result[key] : []).filter(a => a.id !== id);
+          if (list.length > 0) await chrome.storage.local.set({ [key]: list });
+          else await chrome.storage.local.remove(key);
+        } else {
+          await chrome.storage.sync.remove(syncKey(lawId, id));
+        }
+        return { ok: true };
+      } catch (e) {
+        console.error('egov-ext: マーカー・メモの削除に失敗しました:', e);
+        return { ok: false, reason: 'error' };
       }
-      return { ok: true };
-    } catch (e) {
-      console.error('egov-ext: マーカー・メモの削除に失敗しました:', e);
-      return { ok: false, reason: 'error' };
-    }
+    });
   };
 
   /**
    * 法令ごとの一覧を、指定した保存先へ書く（同期の枠・長さを確かめてから）
    * @param {Map<string, Object[]>} byLaw
    * @param {'local'|'sync'} mode
-   * @returns {Promise<{ok: boolean, reason?: string, bytes?: number, items?: number, tooLong?: number}>}
+   * @returns {Promise<{ok: boolean, reason?: string, mode?: 'local'|'sync', bytes?: number, items?: number, tooLong?: number}>}
    */
   async function writeAll(byLaw, mode) {
     let tooLong = 0;
-    byLaw.forEach(list => list.forEach(a => { if (validate(a, mode)) tooLong++; }));
-    if (tooLong > 0) return { ok: false, reason: 'tooLong', tooLong };
+    let quoteTooLong = 0;
+    byLaw.forEach(list => list.forEach(a => {
+      const reason = validate(a, mode);
+      if (reason === 'tooLong') tooLong++;
+      else if (reason === 'quoteTooLong') quoteTooLong++;
+    }));
+    if (tooLong > 0) return { ok: false, reason: 'tooLong', mode, tooLong };
+    if (quoteTooLong > 0) return { ok: false, reason: 'quoteTooLong', mode, tooLong: quoteTooLong };
 
     if (mode === 'local') {
       const items = {};
@@ -290,40 +325,74 @@ window.egovExt = window.egovExt || {};
       bytes += byteSize(key, value);
       count++;
     }));
-    if (bytes > ext.ANNOTATION_SYNC_BUDGET || count > ext.ANNOTATION_SYNC_MAX_ITEMS) {
+    const existingAll = (await chrome.storage.sync.get(null)) || {};
+    let otherBytes = 0;
+    let otherItems = 0;
+    Object.keys(existingAll).forEach(k => {
+      if (k.startsWith(SYNC_PREFIX)) return;
+      otherBytes += byteSize(k, existingAll[k]);
+      otherItems++;
+    });
+    if (
+      bytes > ext.ANNOTATION_SYNC_BUDGET ||
+      count > ext.ANNOTATION_SYNC_MAX_ITEMS ||
+      (otherBytes + bytes) > CHROME_SYNC_TOTAL_BYTES ||
+      (otherItems + count) > CHROME_SYNC_TOTAL_ITEMS
+    ) {
       return { ok: false, reason: 'full', bytes, items: count };
     }
     if (count) await chrome.storage.sync.set(items); // まとめて1回の書き込みにする（1分120回の上限）
     return { ok: true, bytes, items: count };
   }
 
+  function mergeLawAnnotationMaps(baseMap, incomingMap) {
+    incomingMap.forEach((inList, lawId) => {
+      const existing = (baseMap.get(lawId) || []).slice();
+      inList.forEach(item => {
+        const idx = existing.findIndex(a => a.id === item.id);
+        if (idx < 0) {
+          existing.push(item);
+        } else if ((existing[idx].u || existing[idx].a || 0) < (item.u || item.a || 0)) {
+          existing[idx] = item;
+        }
+      });
+      baseMap.set(lawId, existing);
+    });
+    return baseMap;
+  }
+
   /**
    * 保存先を切り替え、いまある分をすべて移す。移せないとき（同期の枠を超える・メモが長すぎる）は切り替えない
    * @param {'local'|'sync'} target
-   * @returns {Promise<{ok: boolean, reason?: string, bytes?: number, items?: number, tooLong?: number}>}
+   * @returns {Promise<{ok: boolean, reason?: string, mode?: 'local'|'sync', bytes?: number, items?: number, tooLong?: number}>}
    */
-  ext.setAnnotationMode = async function(target) {
-    const current = await ext.getAnnotationMode();
-    if (current === target) return { ok: true };
-    try {
-      const byLaw = await readAll(current);
-      const written = await writeAll(byLaw, target);
-      if (!written.ok) return written;
-      await chrome.storage.local.set({ [ext.ANNOTATION_MODE_KEY]: target });
-      // 移し終えてから、元の保存先から消す
-      if (current === 'local') {
-        const keys = Array.from(byLaw.keys()).map(id => LOCAL_PREFIX + id);
-        if (keys.length) await chrome.storage.local.remove(keys);
-      } else {
-        const keys = [];
-        byLaw.forEach((list, lawId) => list.forEach(a => keys.push(syncKey(lawId, a.id))));
-        if (keys.length) await chrome.storage.sync.remove(keys);
+  ext.setAnnotationMode = function(target) {
+    return withAnnotationLock(async () => {
+      const current = await ext.getAnnotationMode();
+      if (current === target) return { ok: true };
+      try {
+        const sourceByLaw = await readAll(current);
+        const targetByLaw = await readAll(target);
+        const merged = mergeLawAnnotationMaps(targetByLaw, sourceByLaw);
+        const written = await writeAll(merged, target);
+        if (!written.ok) return written;
+        await chrome.storage.local.set({ [ext.ANNOTATION_MODE_KEY]: target });
+        // 移し終えてから、元の保存先から消す
+        if (current === 'local') {
+          const keys = Array.from(sourceByLaw.keys()).map(id => LOCAL_PREFIX + id);
+          if (keys.length) await chrome.storage.local.remove(keys);
+        } else {
+          const keys = [];
+          sourceByLaw.forEach((list, lawId) => list.forEach(a => keys.push(syncKey(lawId, a.id))));
+          if (keys.length) await chrome.storage.sync.remove(keys);
+        }
+        return Object.assign({ ok: true }, written);
+      } catch (e) {
+        const quota = /quota/i.test(String(e && e.message));
+        (quota ? console.debug : console.error)('egov-ext: 保存先の切り替えに失敗しました:', e);
+        return { ok: false, reason: quota ? 'quota' : 'error' };
       }
-      return Object.assign({ ok: true }, written);
-    } catch (e) {
-      console.error('egov-ext: 保存先の切り替えに失敗しました:', e);
-      return { ok: false, reason: 'error' };
-    }
+    });
   };
 
   // ---------------------------------------------------------------------------
@@ -347,22 +416,24 @@ window.egovExt = window.egovExt || {};
    * @param {string} title
    * @param {string} [lawNum]
    */
-  ext.rememberLawTitle = async function(lawId, title, lawNum) {
-    if (!lawId || !isUsableLawTitle(title)) return;
-    try {
-      const result = await chrome.storage.local.get(LAW_TITLES_KEY);
-      const titles = (result && result[LAW_TITLES_KEY]) || {};
-      const current = titles[lawId];
-      if (current && current.t === title && (current.n || '') === (lawNum || current.n || '')) return;
-      titles[lawId] = { t: title, n: lawNum || (current && current.n) || '', s: Date.now() };
-      const ids = Object.keys(titles);
-      if (ids.length > LAW_TITLES_MAX) {
-        ids.sort((x, y) => (titles[x].s || 0) - (titles[y].s || 0)).slice(0, ids.length - LAW_TITLES_MAX).forEach(id => delete titles[id]);
+  ext.rememberLawTitle = function(lawId, title, lawNum) {
+    if (!lawId || !isUsableLawTitle(title)) return Promise.resolve();
+    return withTitleLock(async () => {
+      try {
+        const result = await chrome.storage.local.get(LAW_TITLES_KEY);
+        const titles = (result && result[LAW_TITLES_KEY]) || {};
+        const current = titles[lawId];
+        if (current && current.t === title && (current.n || '') === (lawNum || current.n || '')) return;
+        titles[lawId] = { t: title, n: lawNum || (current && current.n) || '', s: Date.now() };
+        const ids = Object.keys(titles);
+        if (ids.length > LAW_TITLES_MAX) {
+          ids.sort((x, y) => (titles[x].s || 0) - (titles[y].s || 0)).slice(0, ids.length - LAW_TITLES_MAX).forEach(id => delete titles[id]);
+        }
+        await chrome.storage.local.set({ [LAW_TITLES_KEY]: titles });
+      } catch (e) {
+        console.debug('egov-ext: 法令名を覚えられませんでした:', e);
       }
-      await chrome.storage.local.set({ [LAW_TITLES_KEY]: titles });
-    } catch (e) {
-      console.debug('egov-ext: 法令名を覚えられませんでした:', e);
-    }
+    });
   };
 
   /**
@@ -403,28 +474,50 @@ window.egovExt = window.egovExt || {};
 
   const KANJI_DIGITS = { '〇': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
   const KANJI_UNITS = { '十': 10, '百': 100, '千': 1000 };
+  const KANJI_LARGE_UNITS = { '万': 10000, '億': 100000000, '兆': 1000000000000 };
 
-  /** 漢数字の並び（「七十七」「二〇二六」など）を算用数字にする */
+  /** 漢数字の並び（「七十七」「二〇二六」「10万」など）を算用数字にする */
   function kanjiRunToArabic(run) {
-    if (!/[十百千万]/.test(run)) {
-      return run.split('').map(c => (KANJI_DIGITS[c] !== undefined ? KANJI_DIGITS[c] : c)).join('');
+    if (!/[十百千万億兆]/.test(run)) {
+      return run.replace(/[〇一二三四五六七八九]/g, c => String(KANJI_DIGITS[c]));
     }
     let total = 0;
     let section = 0;
     let digit = 0;
-    for (const c of run) {
+    let hasDigit = false;
+    let hasSection = false;
+    let i = 0;
+    const leadMatch = run.match(/^[0-9]+/);
+    if (leadMatch) {
+      digit = parseInt(leadMatch[0], 10);
+      hasDigit = true;
+      i = leadMatch[0].length;
+    }
+    for (; i < run.length; i++) {
+      const c = run[i];
       if (KANJI_DIGITS[c] !== undefined) {
-        digit = KANJI_DIGITS[c];
+        digit = digit * 10 + KANJI_DIGITS[c];
+        hasDigit = true;
       } else if (KANJI_UNITS[c]) {
-        section += (digit || 1) * KANJI_UNITS[c];
+        if (!hasDigit) digit = 1;
+        section += digit * KANJI_UNITS[c];
         digit = 0;
-      } else if (c === '万') {
-        total += (section + digit || 1) * 10000;
+        hasDigit = false;
+        hasSection = true;
+      } else if (KANJI_LARGE_UNITS[c]) {
+        if (hasDigit) section += digit;
+        if (!hasSection && !hasDigit) section = 1;
+        total += section * KANJI_LARGE_UNITS[c];
         section = 0;
         digit = 0;
+        hasDigit = false;
+        hasSection = false;
       }
     }
-    return String(total + section + digit);
+    if (hasDigit) section += digit;
+    const value = total + section;
+    if (!Number.isSafeInteger(value)) return run;
+    return String(value);
   }
 
   /**
@@ -438,7 +531,7 @@ window.egovExt = window.egovExt || {};
       .normalize('NFKC')
       .toLowerCase()
       .replace(/\s+/g, '')
-      .replace(/[〇一二三四五六七八九十百千万]+/g, kanjiRunToArabic);
+      .replace(/(?:[0-9]+(?=[十百千万億兆]))?[〇一二三四五六七八九十百千万億兆]+/g, kanjiRunToArabic);
   };
 
   /**
@@ -463,43 +556,84 @@ window.egovExt = window.egovExt || {};
    * @param {Object} data
    * @returns {Promise<{ok: boolean, reason?: string, added?: number, updated?: number}>}
    */
-  ext.importAnnotations = async function(data) {
-    if (!data || data.format !== EXPORT_FORMAT || typeof data.laws !== 'object') {
-      return { ok: false, reason: 'format' };
+  ext.importAnnotations = function(data) {
+    if (!data || data.format !== EXPORT_FORMAT || typeof data.laws !== 'object' || data.laws === null || Array.isArray(data.laws)) {
+      return Promise.resolve({ ok: false, reason: 'format' });
     }
-    const mode = await ext.getAnnotationMode();
-    const byLaw = await readAll(mode);
-    let added = 0;
-    let updated = 0;
-    Object.keys(data.laws).forEach(lawId => {
-      if (!/^[0-9A-Za-z_]+$/.test(lawId) || !Array.isArray(data.laws[lawId])) return;
-      const list = byLaw.get(lawId) || [];
-      data.laws[lawId].forEach(incoming => {
-        if (!incoming || typeof incoming.id !== 'string' || typeof incoming.p !== 'string') return;
-        const clean = {
-          id: incoming.id.slice(0, 16), k: incoming.k === 'provision' ? 'provision' : 'text',
-          p: incoming.p, l: String(incoming.l || ''), q: String(incoming.q || ''), b: String(incoming.b || ''),
-          f: String(incoming.f || ''), o: Number(incoming.o) || 0, c: [1, 2, 3].includes(incoming.c) ? incoming.c : 1,
-          m: String(incoming.m || ''), a: Number(incoming.a) || Date.now(), u: Number(incoming.u) || Date.now()
-        };
-        const index = list.findIndex(a => a.id === clean.id);
-        if (index < 0) { list.push(clean); added++; }
-        else if ((list[index].u || 0) < clean.u) { list[index] = clean; updated++; }
-      });
-      byLaw.set(lawId, list);
-    });
-    const written = await writeAll(byLaw, mode);
-    if (!written.ok) return written;
-    // 書き出したときの法令名の控えも取り込む（この端末で開いたことのない法令の名前を出せるように）
-    if (data.titles && typeof data.titles === 'object') {
-      for (const lawId of Object.keys(data.titles)) {
-        const meta = data.titles[lawId];
-        if (meta && typeof meta.t === 'string' && /^[0-9A-Za-z_]+$/.test(lawId)) {
-          await ext.rememberLawTitle(lawId, meta.t.slice(0, 200), String(meta.n || '').slice(0, 100));
+    return withAnnotationLock(async () => {
+      try {
+        const mode = await ext.getAnnotationMode();
+        const byLaw = await readAll(mode);
+        let added = 0;
+        let updated = 0;
+        const maxValidTimestamp = 8.64e15;
+        const addedIdsByLaw = new Map();
+        Object.keys(data.laws).forEach(lawId => {
+          if (FORBIDDEN_LAW_KEYS.has(lawId) || !/^[0-9A-Za-z_]+$/.test(lawId) || !Array.isArray(data.laws[lawId])) return;
+          const list = byLaw.get(lawId) || [];
+          let addedSet = addedIdsByLaw.get(lawId);
+          if (!addedSet) {
+            addedSet = new Set();
+            addedIdsByLaw.set(lawId, addedSet);
+          }
+          data.laws[lawId].forEach(incoming => {
+            if (!incoming || typeof incoming.id !== 'string' || typeof incoming.p !== 'string') return;
+            const cleanId = incoming.id.replace(/:/g, '').trim().slice(0, 16);
+            const cleanP = incoming.p.trim().slice(0, 128);
+            if (!cleanId || !cleanP) return;
+            const now = Date.now();
+            const oRaw = Number(incoming.o);
+            const aRaw = Number(incoming.a);
+            const uRaw = Number(incoming.u);
+            const clean = {
+              id: cleanId,
+              k: incoming.k === 'provision' ? 'provision' : 'text',
+              p: cleanP,
+              l: String(incoming.l || '').slice(0, 128),
+              q: String(incoming.q || ''),
+              b: String(incoming.b || '').slice(0, 64),
+              f: String(incoming.f || '').slice(0, 64),
+              o: Number.isFinite(oRaw) && oRaw >= 0 ? Math.floor(oRaw) : 0,
+              c: [1, 2, 3].includes(incoming.c) ? incoming.c : 1,
+              m: String(incoming.m || ''),
+              a: Number.isFinite(aRaw) && aRaw > 0 && aRaw <= maxValidTimestamp ? aRaw : now,
+              u: Number.isFinite(uRaw) && uRaw > 0 && uRaw <= maxValidTimestamp ? uRaw : now
+            };
+            const index = list.findIndex(a => a.id === clean.id);
+            if (index < 0) {
+              list.push(clean);
+              addedSet.add(clean.id);
+              added++;
+            } else if ((list[index].u || 0) < clean.u) {
+              list[index] = clean;
+              if (!addedSet.has(clean.id)) updated++;
+            }
+          });
+          if (list.length > 0) {
+            byLaw.set(lawId, list);
+          }
+        });
+        if (added > 0 || updated > 0) {
+          const written = await writeAll(byLaw, mode);
+          if (!written.ok) return written;
         }
+        // 書き出したときの法令名の控えも取り込む（この端末で開いたことのない法令の名前を出せるように）
+        if (data.titles && typeof data.titles === 'object' && !Array.isArray(data.titles)) {
+          for (const lawId of Object.keys(data.titles)) {
+            if (FORBIDDEN_LAW_KEYS.has(lawId) || !/^[0-9A-Za-z_]+$/.test(lawId)) continue;
+            const meta = data.titles[lawId];
+            if (meta && typeof meta.t === 'string') {
+              await ext.rememberLawTitle(lawId, meta.t.slice(0, 200), String(meta.n || '').slice(0, 100));
+            }
+          }
+        }
+        return { ok: true, added, updated };
+      } catch (e) {
+        const quota = /quota/i.test(String(e && e.message));
+        (quota ? console.debug : console.error)('egov-ext: マーカー・メモの読み込みに失敗しました:', e);
+        return { ok: false, reason: quota ? 'quota' : 'error' };
       }
-    }
-    return { ok: true, added, updated };
+    });
   };
 
   /**

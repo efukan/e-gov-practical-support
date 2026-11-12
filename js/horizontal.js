@@ -28,10 +28,17 @@ window.egovExt = window.egovExt || {};
 
     // 1. 法令番号 (年号 + 法律等種類 + 第何号) の変換 (例: 令和五年法律第百二号 ➔ 令和５年法律第１０２号)
     text = text.replace(ERA_LAW_NUM_REGEX, function(match, yearPart, typePart, numPart) {
+      if (/^〇+$/.test(numPart)) {
+        if (!yearPart) return match;
+        const yearKanji = yearPart.replace(/^(昭和|平成|令和|明治|大正)/, '').replace(/年$/, '');
+        if (/^〇+$/.test(yearKanji)) return match;
+        const era = yearPart.match(/^(昭和|平成|令和|明治|大正)/)[1];
+        return era + ext.kanjiToFullWidthArabic(yearKanji) + '年' + typePart + '第' + numPart + '号';
+      }
       let result = '';
       if (yearPart) {
         const yearKanji = yearPart.replace(/^(昭和|平成|令和|明治|大正)/, '').replace(/年$/, '');
-        const yearArabic = ext.kanjiToFullWidthArabic(yearKanji);
+        const yearArabic = /^〇+$/.test(yearKanji) ? yearKanji : ext.kanjiToFullWidthArabic(yearKanji);
         const era = yearPart.match(/^(昭和|平成|令和|明治|大正)/)[1];
         result += era + yearArabic + '年';
       }
@@ -41,6 +48,7 @@ window.egovExt = window.egovExt || {};
 
     // 2. 引用条項 (第何条、第何項、第何号、第何章、第何節、第何款、第何目、第何編、第何表) の変換
     text = text.replace(REFER_CLAUSE_REGEX, function(match, kanji, suffix) {
+      if (/^〇+$/.test(kanji)) return match;
       return '第' + ext.kanjiToFullWidthArabic(kanji) + suffix;
     });
 
@@ -56,6 +64,7 @@ window.egovExt = window.egovExt || {};
 
     // 3. 別表第〇、様式第〇 の変換 (例: 別表第一 ➔ 別表第１)
     text = text.replace(SPECIAL_TABLE_STYLE_REGEX, function(match, prefix, kanji) {
+      if (/^〇+$/.test(kanji)) return match;
       return prefix + ext.kanjiToFullWidthArabic(kanji);
     });
 
@@ -64,6 +73,7 @@ window.egovExt = window.egovExt || {};
     do {
       prevText = text;
       text = text.replace(SUB_BRANCH_NUM_KANJI_REGEX, function(match, prefix, kanji) {
+        if (/^〇+$/.test(kanji)) return match;
         return prefix + 'の' + ext.kanjiToFullWidthArabic(kanji);
       });
       text = text.replace(SUB_BRANCH_NUM_HALF_REGEX, function(match, prefix, numStr) {
@@ -83,6 +93,7 @@ window.egovExt = window.egovExt || {};
   function convertItemTitleToHorizontal(originalText) {
     if (!originalText) return '';
     const trimmed = originalText.trim();
+    if (/^〇+$/.test(trimmed)) return originalText;
     
     // 既に変換済みのカッコ書き（例: "(1)" や "(1)の2"）の場合は二重カッコを防ぐためスキップ
     if (/^\([0-9]+\)(の[0-9]+)*$/.test(trimmed)) {
@@ -96,6 +107,7 @@ window.egovExt = window.egovExt || {};
     // 枝番の処理 (パターンA: (1)の2, パターンB: (1)の2の3)
     if (trimmed.includes('の')) {
       const parts = trimmed.split('の');
+      if (parts.some(p => /^〇+$/.test(p.trim()))) return originalText;
       const convertedParts = parts.map(part => ext.kanjiToArabic(part.trim()));
       if (convertedParts.every(part => part !== '' && !isNaN(part))) {
         const main = convertedParts[0];
@@ -105,7 +117,7 @@ window.egovExt = window.egovExt || {};
     }
 
     const arabic = ext.kanjiToArabic(trimmed);
-    if (arabic) {
+    if (arabic && /^[0-9]+$/.test(arabic)) {
       return `(${arabic})${spaceSuffix}`;
     }
 
@@ -121,6 +133,7 @@ window.egovExt = window.egovExt || {};
   function convertParagraphNumToHorizontal(originalText) {
     if (!originalText) return '';
     const trimmed = originalText.trim();
+    if (/^〇+$/.test(trimmed)) return originalText;
     const arabic = ext.kanjiToArabic(trimmed);
     if (arabic && !isNaN(arabic)) {
       const fullWidth = ext.toFullWidthArabic(arabic);
@@ -161,76 +174,147 @@ window.egovExt = window.egovExt || {};
       }
     }
 
-    // 0. 古い法令（民法など）向けの事前処理：ItemTitle クラスの動的付与
-    containers.forEach(c => {
-      let itemSentences = Array.from(ext.deepQuerySelectorAll(c, '._div_ItemSentence, .ItemSentence'));
-      const el = c.nodeType === Node.TEXT_NODE ? c.parentElement : c;
-      if (el && el.matches && el.matches('._div_ItemSentence, .ItemSentence')) {
-        itemSentences.push(el);
-      } else if (el && el.closest && el.closest('._div_ItemSentence, .ItemSentence')) {
-        itemSentences.push(el.closest('._div_ItemSentence, .ItemSentence'));
-      }
-      
-      // 重複を排除
-      itemSentences = [...new Set(itemSentences)];
-
-      itemSentences.forEach(sentence => {
-        const firstChild = sentence.firstElementChild;
-        if (firstChild && firstChild.tagName && firstChild.tagName.toLowerCase() === 'span') {
-          const trimmedText = firstChild.textContent.trim();
-          if (ITEM_TITLE_PATTERN.test(trimmedText) || ITEM_TITLE_ARABIC_PATTERN.test(trimmedText)) {
-            firstChild.classList.add('ItemTitle');
-          }
-        }
-      });
-    });
-
-    // 1. 本文内テキストノードの変換
-    // 拡張機能自身が生成した装飾用 span（.egov-*）は親ブロックの TreeWalker で走査されるためクエリ段階から除外する
-    const LEAF_CANDIDATE_SELECTOR = 'div, p, h1, h2, h3, h4, h5, h6, li, td, th, span:not([class*="egov-"]), a:not([class*="egov-"])';
-    let allBlocks = [];
-    containers.forEach(c => {
-      if (targetContainer && targetContainer.matches && targetContainer.matches('div, p, h1, h2, h3, h4, h5, h6, li, td, th, span, a')) {
-        allBlocks.push(targetContainer);
-      }
-      const blocks = ext.deepQuerySelectorAll(c, LEAF_CANDIDATE_SELECTOR);
-      for (let i = 0; i < blocks.length; i++) {
-        allBlocks.push(blocks[i]);
-      }
-    });
-
     const titlebar = document.getElementById('titlebar');
-    
-    const candidateLeaves = allBlocks.filter(el => {
-      if (titlebar && (titlebar === el || titlebar.contains(el))) return false;
-      if (el.closest && el.closest(ext.SELF_UI_SELECTOR)) return false;
-      
-      // Prevent processLeaf from conflicting with processItem and processPara
-      const closestTitle = el.closest ? el.closest('.ItemTitle, ._div_ItemTitle, .itemtitle, .ParagraphNum, ._div_ParagraphNum, .paragraphtitle') : null;
-      if (closestTitle) {
-        if (closestTitle.classList.contains('paragraphtitle') && closestTitle.textContent.includes('条')) {
-          // 例外としてスキップしない
-        } else {
-          return false;
-        }
-      }
-      // querySelector は最初の1件で打ち切られるため querySelectorAll(...).length === 0 より速い
-      return !el.querySelector(ext.BLOCK_SELECTOR);
-    });
+    const BLOCK_TAGS = new Set(['DIV', 'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'TD', 'TH']);
 
-    // 親ブロックがすでに candidateLeaves に含まれている場合、その内部の span や a を重複して走査しない
-    const leafSet = new Set(candidateLeaves);
-    const leafBlocks = candidateLeaves.filter(el => {
-      const tag = el.tagName;
-      if (tag === 'SPAN' || tag === 'A') {
-        let p = el.parentElement;
-        while (p && p !== targetContainer && p !== document.body) {
-          if (leafSet.has(p)) return false;
-          p = p.parentElement;
-        }
+    const isExcludedSelfUI = (nodeOrEl) => {
+      if (!ext.SELF_UI_SELECTOR || !nodeOrEl) return false;
+      const el = nodeOrEl.nodeType === 3 ? nodeOrEl.parentElement : nodeOrEl;
+      if (!el || !el.closest) return false;
+      const selfUI = el.closest(ext.SELF_UI_SELECTOR);
+      if (!selfUI) return false;
+      if (targetContainer && (targetContainer === selfUI || selfUI.contains(targetContainer))) {
+        return false;
       }
       return true;
-    });
+    };
+
+    const isAllowedSelfUIElement = (el) => {
+      if (!ext.SELF_UI_SELECTOR || !el || !el.matches || !el.matches(ext.SELF_UI_SELECTOR)) return true;
+      return Boolean(targetContainer && (targetContainer === el || el.contains(targetContainer)));
+    };
+
+    const leafBlocks = [];
+    const leafSidebarFlags = [];
+    const itemTitles = [];
+    const paragraphNums = [];
+    const seenItemSentences = new Set();
+    const seenItemTitles = new Set();
+    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+
+    const maybePromoteItemTitle = (sentence) => {
+      if (!sentence || seenItemSentences.has(sentence)) return;
+      seenItemSentences.add(sentence);
+      const firstChild = sentence.firstElementChild;
+      if (firstChild && firstChild.tagName === 'SPAN') {
+        const trimmedText = firstChild.textContent.trim();
+        if (ITEM_TITLE_PATTERN.test(trimmedText) || ITEM_TITLE_ARABIC_PATTERN.test(trimmedText)) {
+          firstChild.classList.add('ItemTitle');
+        }
+      }
+    };
+
+    // 1回のトップダウン＋ボトムアップ走査で leafBlocks / itemTitles / paragraphNums を同時収集する
+    const collectAllTargets = (c) => {
+      const rootNode = c.nodeType === Node.TEXT_NODE ? c.parentElement : c;
+      if (!rootNode) return;
+      if (rootNode.closest) {
+        const ancItemSentence = rootNode.closest('._div_ItemSentence, .ItemSentence');
+        if (ancItemSentence) maybePromoteItemTitle(ancItemSentence);
+      }
+
+      const initInTitle = (() => {
+        if (!rootNode.closest) return false;
+        const t = rootNode.closest('.ItemTitle, ._div_ItemTitle, .itemtitle, .ParagraphNum, ._div_ParagraphNum, .paragraphtitle');
+        return Boolean(t && !(t.classList.contains('paragraphtitle') && /[条條]/.test(t.textContent)));
+      })();
+      const initInSidebar = Boolean(rootNode.closest && ext.SIDEBAR_SELECTOR && rootNode.closest(ext.SIDEBAR_SELECTOR));
+      if (titlebar && (titlebar === rootNode || titlebar.contains(rootNode))) return;
+      if (isExcludedSelfUI(rootNode)) return;
+
+      const walk = (el, inTitle, inSidebar, isRoot) => {
+        if (!el || el.nodeType !== 1) return false;
+        if (titlebar && el === titlebar) return BLOCK_TAGS.has(el.tagName);
+        if (!isRoot && !isAllowedSelfUIElement(el)) {
+          return BLOCK_TAGS.has(el.tagName) || Boolean(el.firstElementChild && el.querySelector && el.querySelector(ext.BLOCK_SELECTOR));
+        }
+
+        const cls = typeof el.className === 'string' ? el.className : '';
+        const tag = el.tagName;
+        if (cls.includes('ItemSentence') && el.matches && el.matches('._div_ItemSentence, .ItemSentence')) {
+          maybePromoteItemTitle(el);
+        }
+
+        const nextSidebar = inSidebar || Boolean(ext.SIDEBAR_SELECTOR && (cls.includes('sidebar') || cls.includes('toc') || el.id === 'sidebar') && el.matches && el.matches(ext.SIDEBAR_SELECTOR));
+
+        let nextTitle = inTitle;
+        if (cls.includes('Title') || cls.includes('title') || cls.includes('Num') || cls.includes('num')) {
+          if ((!isRoot || targetContainer === el) && el.matches && el.matches('.ItemTitle, ._div_ItemTitle, .itemtitle, .egov-ext-preview-item-title')) {
+            if (!seenItemTitles.has(el)) {
+              seenItemTitles.add(el);
+              itemTitles.push(el);
+            }
+          }
+          if (!nextTitle && el.matches && el.matches('.ItemTitle, ._div_ItemTitle, .itemtitle, .ParagraphNum, ._div_ParagraphNum, .paragraphtitle')) {
+            if (!(el.classList.contains('paragraphtitle') && /[条條]/.test(el.textContent))) {
+              nextTitle = true;
+            }
+          }
+          if ((!isRoot || targetContainer === el) && el.matches && el.matches('.ParagraphNum, ._div_ParagraphNum, .paragraphtitle, .egov-ext-preview-paragraph-num')) {
+            if (!/[条條]/.test(el.textContent)) {
+              paragraphNums.push(el);
+            }
+          }
+        }
+
+        const isBlock = BLOCK_TAGS.has(tag);
+        const isInlineCandidate = !isBlock && (tag === 'SPAN' || tag === 'A') && !cls.includes('egov-');
+        const isCandidate = isBlock || isInlineCandidate;
+        const canCollectHere = isCandidate && (!isRoot || (targetContainer && targetContainer === el));
+        const savedLen = leafBlocks.length;
+
+        let childHasBlock = false;
+        const children = el.children;
+        if (children) {
+          for (let i = 0; i < children.length; i++) {
+            if (walk(children[i], nextTitle, nextSidebar, false)) {
+              childHasBlock = true;
+            }
+          }
+        }
+        if (hasShadows && el.shadowRoot) {
+          const sChildren = el.shadowRoot.children;
+          for (let i = 0; i < sChildren.length; i++) {
+            if (walk(sChildren[i], nextTitle, nextSidebar, false)) {
+              childHasBlock = true;
+            }
+          }
+        }
+
+        if (canCollectHere && !nextTitle && !childHasBlock) {
+          // 自分が末端候補なら、内部の span/a 候補を重複登録しないよう取り消す
+          leafBlocks.length = savedLen;
+          leafSidebarFlags.length = savedLen;
+          leafBlocks.push(el);
+          leafSidebarFlags.push(nextSidebar);
+        }
+
+        return isBlock || childHasBlock;
+      };
+
+      walk(rootNode, initInTitle, initInSidebar, true);
+    };
+
+    for (let ci = 0; ci < containers.length; ci++) {
+      collectAllTargets(containers[ci]);
+    }
+
+    const leafSidebarMap = new WeakMap();
+    for (let i = 0; i < leafBlocks.length; i++) {
+      leafSidebarMap.set(leafBlocks[i], leafSidebarFlags[i]);
+    }
+
+    const SKIP_INLINE_TITLE_RE = /ItemTitle|_div_ItemTitle|itemtitle|ParagraphNum|_div_ParagraphNum|paragraphtitle/;
 
     const processLeaf = (block) => {
       const currentText = block.textContent;
@@ -248,46 +332,47 @@ window.egovExt = window.egovExt || {};
         ext.saveOriginalHTML(block);
       }
 
-      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null, false);
-      const nodes = [];
-      while (walker.nextNode()) {
-        nodes.push(walker.currentNode);
-      }
+      const isBlockInSidebar = leafSidebarMap.has(block)
+        ? leafSidebarMap.get(block)
+        : Boolean(block.closest && ext.SIDEBAR_SELECTOR && block.closest(ext.SIDEBAR_SELECTOR));
 
-      nodes.forEach(node => {
-        if (node.parentNode && node.parentNode.closest) {
-          const selfUI = node.parentNode.closest(ext.SELF_UI_SELECTOR);
-          if (selfUI) {
-            // ツールチップ内の個別変換が明示的に指定された場合のみ例外として許可
-            if (targetContainer && (targetContainer === selfUI || targetContainer.contains(selfUI))) {
-              // 許可
-            } else {
-              return;
+      const visitTextNodes = (node, inTitle) => {
+        const children = node.childNodes;
+        for (let i = 0; i < children.length; i++) {
+          const ch = children[i];
+          if (ch.nodeType === 3) {
+            if (inTitle) continue;
+            // 目次（サイドバー）のテキストノードは、イベントリスナ破壊防止のためテキストのインプレース書き戻しで復元する
+            if (isBlockInSidebar && ch._originalText === undefined) {
+              ch._originalText = ch.textContent;
+            }
+            const newVal = convertLawTextToHorizontal(ch.textContent);
+            if (ch.textContent !== newVal) {
+              ch.textContent = newVal;
+            }
+          } else if (ch.nodeType === 1) {
+            if (ext.SELF_UI_SELECTOR && ch.matches && ch.matches(ext.SELF_UI_SELECTOR)) {
+              if (!(targetContainer && (targetContainer === ch || ch.contains(targetContainer)))) {
+                continue;
+              }
+            }
+            let nextInTitle = inTitle;
+            if (!nextInTitle) {
+              const cls = typeof ch.className === 'string' ? ch.className : '';
+              if (SKIP_INLINE_TITLE_RE.test(cls) && ch.matches && ch.matches('.ItemTitle, ._div_ItemTitle, .itemtitle, .ParagraphNum, ._div_ParagraphNum, .paragraphtitle')) {
+                if (!(ch.classList.contains('paragraphtitle') && /[条條]/.test(ch.textContent))) {
+                  nextInTitle = true;
+                }
+              }
+            }
+            if (!nextInTitle) {
+              visitTextNodes(ch, false);
             }
           }
-
-          const closestTitle = node.parentNode.closest('.ItemTitle, ._div_ItemTitle, .itemtitle, .ParagraphNum, ._div_ParagraphNum, .paragraphtitle');
-          if (closestTitle) {
-            if (closestTitle.classList.contains('paragraphtitle') && closestTitle.textContent.includes('条')) {
-              // 例外としてスキップしない
-            } else {
-              return;
-            }
-          }
         }
+      };
 
-        // 目次（サイドバー）のテキストノードは、イベントリスナ破壊防止のためinnerHTMLではなくテキストのインプレース書き戻しで復元する
-        const isInsideSidebar = node.parentNode && node.parentNode.closest && node.parentNode.closest(ext.SIDEBAR_SELECTOR);
-        if (isInsideSidebar && node._originalText === undefined) {
-          node._originalText = node.textContent;
-        }
-
-        const newVal = convertLawTextToHorizontal(node.textContent);
-        if (node.textContent !== newVal) {
-          node.textContent = newVal;
-        }
-      });
-
+      visitTextNodes(block, false);
       block._egov_horizDone = block.textContent;
     };
 
@@ -297,15 +382,7 @@ window.egovExt = window.egovExt || {};
       ext.runTaskInChunks('horizontal_leaf', leafBlocks, processLeaf, 100);
     }
 
-    // 2. 号の見出しの変換
-    let itemTitles = [];
-    containers.forEach(c => {
-      if (targetContainer && targetContainer.matches && targetContainer.matches('.ItemTitle, ._div_ItemTitle, .itemtitle, .egov-ext-preview-item-title')) {
-        itemTitles.push(targetContainer);
-      }
-      const titles = Array.from(ext.deepQuerySelectorAll(c, '.ItemTitle, ._div_ItemTitle, .itemtitle, .egov-ext-preview-item-title'));
-      itemTitles = itemTitles.concat(titles);
-    });
+    // 2. 号の見出しの変換（既収集の itemTitles を利用）
 
     const processItem = (el) => {
       if (ext.saveOriginalHTML) {
@@ -315,7 +392,11 @@ window.egovExt = window.egovExt || {};
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
       const nodes = [];
       while (walker.nextNode()) {
-        nodes.push(walker.currentNode);
+        const node = walker.currentNode;
+        if (isExcludedSelfUI(node)) {
+          continue;
+        }
+        nodes.push(node);
       }
       nodes.forEach(node => {
         const newVal = convertItemTitleToHorizontal(node.textContent);
@@ -345,18 +426,7 @@ window.egovExt = window.egovExt || {};
       ext.runTaskInChunks('horizontal_item', itemTitles, processItem, 100);
     }
 
-    // 3. 古い法令などの項番号見出しの変換
-    let paragraphNums = [];
-    containers.forEach(c => {
-      if (targetContainer && targetContainer.matches && targetContainer.matches('.ParagraphNum, ._div_ParagraphNum, .paragraphtitle, .egov-ext-preview-paragraph-num')) {
-        if (!targetContainer.textContent.includes('条')) {
-          paragraphNums.push(targetContainer);
-        }
-      }
-      const nums = ext.deepQuerySelectorAll(c, '.ParagraphNum, ._div_ParagraphNum, .paragraphtitle, .egov-ext-preview-paragraph-num');
-      const filteredNums = Array.from(nums).filter(el => !el.textContent.includes('条'));
-      paragraphNums = paragraphNums.concat(filteredNums);
-    });
+    // 3. 古い法令などの項番号見出しの変換（既収集の paragraphNums を利用）
 
     const processPara = (el) => {
       if (ext.saveOriginalHTML) {
@@ -366,7 +436,11 @@ window.egovExt = window.egovExt || {};
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
       const nodes = [];
       while (walker.nextNode()) {
-        nodes.push(walker.currentNode);
+        const node = walker.currentNode;
+        if (isExcludedSelfUI(node)) {
+          continue;
+        }
+        nodes.push(node);
       }
       nodes.forEach(node => {
         const newVal = convertParagraphNumToHorizontal(node.textContent);

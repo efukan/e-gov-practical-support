@@ -63,34 +63,37 @@ window.egovExt = window.egovExt || {};
         ext.saveOriginalHTML(block);
       }
 
-      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null, false);
+      const CONJ_SKIP_HINT_RE = /Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
       const nodes = [];
-      while (walker.nextNode()) {
-        nodes.push(walker.currentNode);
-      }
-
-      nodes.forEach(node => {
-        if (!node.parentNode) return;
-
-        // 既に接続詞で囲まれている場合、または自作UI・スクリプト等の場合はスキップ
-        if (node.parentNode.closest && (
-          node.parentNode.closest('.egov-conjunction') ||
-          node.parentNode.closest(ext.SELF_UI_SELECTOR) ||
-          node.parentNode.closest(ext.EXCLUDED_SELECTORS)
-        )) {
-          return;
+      const collectConjNodes = (el) => {
+        const children = el.childNodes;
+        for (let i = 0; i < children.length; i++) {
+          const ch = children[i];
+          if (ch.nodeType === 3) {
+            if (ch.nodeValue && CONJUNCTION_CHECK_REGEX.test(ch.nodeValue)) {
+              nodes.push(ch);
+            }
+          } else if (ch.nodeType === 1) {
+            const tag = ch.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
+            const cls = typeof ch.className === 'string' ? ch.className : '';
+            const id = ch.id || '';
+            if (cls.includes('egov-conjunction')) continue;
+            if ((CONJ_SKIP_HINT_RE.test(cls) || id.startsWith('egov-ext-')) && ch.matches &&
+                (ch.matches(ext.SELF_UI_SELECTOR) || ch.matches(ext.EXCLUDED_SELECTORS))) {
+              continue;
+            }
+            collectConjNodes(ch);
+          }
         }
+      };
+      collectConjNodes(block);
 
-        const parentTagName = (node.parentNode.tagName || '').toLowerCase();
-        if (parentTagName === 'script' || parentTagName === 'style' || parentTagName === 'textarea') {
-          return;
-        }
+      for (let ni = 0; ni < nodes.length; ni++) {
+        const node = nodes[ni];
+        if (!node.parentNode) continue;
 
         const text = node.nodeValue;
-        if (!text || !CONJUNCTION_CHECK_REGEX.test(text)) {
-          return;
-        }
-
         CONJUNCTION_SPLIT_REGEX.lastIndex = 0;
         const frag = document.createDocumentFragment();
         let lastIdx = 0;
@@ -120,7 +123,7 @@ window.egovExt = window.egovExt || {};
         }
 
         node.parentNode.replaceChild(frag, node);
-      });
+      }
     };
 
     // targetContainer 指定時（同期処理）か全体処理（非同期チャンク分割）かで分岐

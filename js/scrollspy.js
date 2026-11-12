@@ -204,10 +204,32 @@ window.egovExt = window.egovExt || {};
       rootMargin: "-10% 0px -50% 0px"
     });
 
-    const elementsToTrack = Array.from(ext.deepQuerySelectorAll(mainContent, '[id], a[name]')).filter(el => {
-      const id = el.id || el.name;
-      return id && tocMap.has(id);
+    const elementsToTrack = [];
+    const missingIds = [];
+    tocMap.forEach((_, id) => {
+      const byId = document.getElementById(id);
+      if (byId && (!ext.hasShadowRoots || !ext.hasShadowRoots() ? mainContent.contains(byId) : true)) {
+        elementsToTrack.push(byId);
+      } else {
+        missingIds.push(id);
+      }
     });
+    if (missingIds.length > 0) {
+      const missingSet = new Set(missingIds);
+      const selector = (ext.hasShadowRoots && ext.hasShadowRoots()) ? '[id], a[name]' : 'a[name]';
+      const fallbackNodes = (ext.hasShadowRoots && ext.hasShadowRoots())
+        ? ext.deepQuerySelectorAll(mainContent, selector)
+        : mainContent.querySelectorAll(selector);
+      for (let i = 0; i < fallbackNodes.length; i++) {
+        const el = fallbackNodes[i];
+        const fid = el.id || el.getAttribute('name') || el.name;
+        if (fid && missingSet.has(fid)) {
+          elementsToTrack.push(el);
+          missingSet.delete(fid);
+          if (missingSet.size === 0) break;
+        }
+      }
+    }
     elementsToTrack.forEach(el => ext.scrollSpyObserver.observe(el));
   };
 

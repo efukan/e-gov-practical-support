@@ -1039,7 +1039,447 @@ check('定義語の抽出とハイライト', async () => true);
     if (isSelfGeneratedElement(normalArticle)) throw new Error('通常のArticleが自作要素と誤判定された');
     if (isSelfGeneratedElement(normalSentence)) throw new Error('通常のParagraphSentenceが自作要素と誤判定された');
 
+    // 6. 接続詞ハイライト・戻るボタン・SVG要素 (SVGAnimatedString className)
+    const conjEl = document.createElement('span');
+    conjEl.className = 'egov-conjunction';
+    const returnBtn = document.createElement('button');
+    returnBtn.id = 'egov-ext-return';
+    const svgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svgEl.setAttribute('class', 'egov-ext-icon');
+    if (!isSelfGeneratedElement(conjEl)) throw new Error('egov-conjunction が自作要素と判定されなかった');
+    if (!isSelfGeneratedElement(returnBtn)) throw new Error('egov-ext-return が自作要素と判定されなかった');
+    if (!isSelfGeneratedElement(svgEl)) throw new Error('SVG要素の class が自作要素と判定されなかった');
+
     return '自作要素・通常要素の完全分離識別確認';
+  });
+
+  console.log('\n--- 敵対的レビュー修正のリグレッション検証 ---');
+
+  check('kanjiToArabic と arabicToKanji / toKanjiNumber の桁表現と互換変換', () => {
+    if (ext.kanjiToArabic('三五') !== '35') throw new Error(`三五=${ext.kanjiToArabic('三五')}`);
+    if (ext.kanjiToArabic('二〇二五') !== '2025') throw new Error(`二〇二五=${ext.kanjiToArabic('二〇二五')}`);
+    if (ext.kanjiToArabic('二五万') !== '250000') throw new Error(`二五万=${ext.kanjiToArabic('二五万')}`);
+    if (ext.arabicToKanji(12) !== '十二') throw new Error(`12=${ext.arabicToKanji(12)}`);
+    if (ext.arabicToKanji('２') !== '二') throw new Error(`２=${ext.arabicToKanji('２')}`);
+    if (ext.arabicToKanji('二') !== '二') throw new Error(`二=${ext.arabicToKanji('二')}`);
+    if (ext.toKanjiNumber('67') !== '六十七') throw new Error(`67=${ext.toKanjiNumber('67')}`);
+    return '桁連結・双方向漢数字変換を確認';
+  });
+
+  check('horizontal.js がプレースホルダ〇を残し号・項内の自作UIボタン文字列を書き換えないこと', () => {
+    const prevHoriz = ext.settings.horizontal;
+    const prevGlobal = ext.settings.global;
+    ext.settings.global = true;
+    ext.settings.horizontal = true;
+    const box = document.createElement('div');
+    box.innerHTML = `
+      <div class="_div_ItemTitle"><span>〇</span><button class="egov-ext-backref-btn">第三条</button></div>
+      <div class="_div_ParagraphNum"><span>〇</span><button class="egov-ext-citation-btn">第二項</button></div>
+      <p class="_div_ParagraphSentence">第〇条、令和〇年法律第〇〇号、別表第〇〇、条の〇〇、第二〇条</p>
+    `;
+    document.body.appendChild(box);
+    try {
+      ext.applyHorizontalConversion(box);
+      const pText = box.querySelector('._div_ParagraphSentence').textContent;
+      if (!pText.includes('第〇条') || !pText.includes('令和〇年法律第〇〇号') || !pText.includes('別表第〇〇') || !pText.includes('条の〇〇')) {
+        throw new Error(`プレースホルダ〇が誤変換された: ${pText}`);
+      }
+      if (!pText.includes('第２０条')) throw new Error(`第二〇条が変換されない: ${pText}`);
+      if (box.querySelector('._div_ItemTitle > span').textContent !== '〇') throw new Error('ItemTitleの〇が破壊された');
+      if (box.querySelector('._div_ParagraphNum > span').textContent !== '〇') throw new Error('ParagraphNumの〇が破壊された');
+      if (box.querySelector('.egov-ext-backref-btn').textContent !== '第三条') throw new Error('号見出し内の自作ボタン文字が書き換わった');
+      if (box.querySelector('.egov-ext-citation-btn').textContent !== '第二項') throw new Error('項見出し内の自作ボタン文字が書き換わった');
+      return '〇保護・SELF_UI_SELECTOR除外を確認';
+    } finally {
+      box.remove();
+      ext.settings.horizontal = prevHoriz;
+      ext.settings.global = prevGlobal;
+    }
+  });
+
+  check('formatInlinePreview が見出し内子要素(<ruby>/<span>)を破壊せず、createTipActionButton がラベルをHTML解釈しないこと', () => {
+    const prevHoriz = ext.settings.horizontal;
+    ext.settings.horizontal = true;
+    try {
+      const wrap = document.createElement('div');
+      wrap.innerHTML = `
+        <div class="_div_ArticleTitle"><ruby>第一条<rt>だいいちじょう</rt></ruby><span class="egov-definition-highlight">定義</span></div>
+        <div class="_div_ParagraphNum"><span>二</span></div>
+        <div class="_div_ItemTitle"><span>一</span></div>
+      `;
+      ext.formatInlinePreview(wrap);
+      const titleEl = wrap.querySelector('._div_ArticleTitle');
+      if (!titleEl.querySelector('ruby') || titleEl.querySelector('rt').textContent !== 'だいいちじょう') {
+        throw new Error('ArticleTitle内の<ruby><rt>が破壊された');
+      }
+      if (!titleEl.querySelector('.egov-definition-highlight')) {
+        throw new Error('ArticleTitle内の<span>が破壊された');
+      }
+      if (!titleEl.textContent.endsWith('　') || !wrap.querySelector('._div_ParagraphNum span') || !wrap.querySelector('._div_ItemTitle span')) {
+        throw new Error('子要素保持または末尾全角スペース正規化に失敗');
+      }
+      const btn = ext.createTipActionButton({ icon: 'open', label: '<img src=x onerror=1>' });
+      if (btn.querySelector('img')) throw new Error('ラベル文字列がHTMLとして解釈された');
+      if (btn.querySelector('span').textContent !== '<img src=x onerror=1>') throw new Error('ラベル文字列が正しく設定されていない');
+      return '見出し子要素保持・安全DOM構築を確認';
+    } finally {
+      ext.settings.horizontal = prevHoriz;
+    }
+  });
+
+  await check('tooltip.hide() が即時に非表示かつフェード完了後に中身を空にし、buildPreviewContent が id/name を除去すること', async () => {
+    const tip = ext.createTooltip({ variant: 'reference', showDelay: 0, hideDelay: 0 });
+    ext.attachTooltip(tip);
+    const anchor = document.createElement('a');
+    anchor.textContent = '参照';
+    document.body.appendChild(anchor);
+    const body = document.createElement('div');
+    body.id = 'smoke-tip-dup-id';
+    tip.show(anchor, body, true);
+    if (!document.getElementById('smoke-tip-dup-id')) throw new Error('表示中の要素が見つからない');
+    tip.hide(true);
+    if (tip.el.classList.contains('visible')) throw new Error('hide(true) 直後も visible クラスが残っている');
+    await new Promise(r => setTimeout(r, 230));
+    if (document.getElementById('smoke-tip-dup-id')) throw new Error('非表示フェード完了後もツールチップ内のDOM/IDが残留している');
+
+    // デタッチ済みアンカーに対しては (10px, 10px) 等に誤表示されないこと
+    anchor.remove();
+    const detachedBody = document.createElement('div');
+    detachedBody.textContent = 'デタッチ後';
+    tip.show(anchor, detachedBody, true);
+    if (tip.el.classList.contains('visible')) throw new Error('切り離されたアンカーに対してツールチップが表示された');
+    tip.destroy();
+
+    const target = document.getElementById('Mp-At_1');
+    const preview = ext._testReferPopup.buildPreviewContent(target);
+    if (preview.querySelector('[id], [name]')) throw new Error('buildPreviewContent のクローンに id/name が残留している');
+    if (target.id !== 'Mp-At_1') throw new Error('元本文の id が変更された');
+    return 'ツールチップ遅延クリア・デタッチ抑止・クローンID除去を確認';
+  });
+
+  check('buildArticlePreviewCacheKey がハッシュ無し(Mp)リンクを条文パス別に分離すること', () => {
+    const k1 = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp', '第10条', '');
+    const k2 = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp', '第20条', '');
+    const k3 = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp-At_709', '第七百九条', '');
+    if (k1 === k2) throw new Error('hash無しの異なる条文リンクが同じキャッシュキーになった');
+    if (k3 !== '129AC0000000089:Mp-At_709') throw new Error(`既存形式キーが変化した: ${k3}`);
+    return 'キャッシュキー分離を確認';
+  });
+
+  await check('jump.js が漢数字の条番号入力で本則条文にジャンプできること', async () => {
+    const prevJump = ext.settings.jump;
+    const prevGlobal = ext.settings.global;
+    ext.settings.global = true;
+    ext.settings.jump = true;
+    try {
+      ext.setupJumpSearch();
+      const input = document.querySelector('#egov-ext-jump-container .egov-ext-jump-input');
+      if (!input) throw new Error('ジャンプ検索入力欄が無い');
+      input.value = '第一条';
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise(r => setTimeout(r, 40));
+      const art1 = document.getElementById('Mp-At_1');
+      if (!art1.classList.contains('egov-ext-jump-target')) {
+        throw new Error('「第一条」入力で #Mp-At_1 にジャンプしなかった');
+      }
+      art1.classList.remove('egov-ext-jump-target');
+      return '漢数字ジャンプを確認';
+    } finally {
+      if (ext.cancelScrollPin) ext.cancelScrollPin();
+      if (ext._pendingSmoothScroll) ext._pendingSmoothScroll();
+      ext.settings.jump = prevJump;
+      ext.settings.global = prevGlobal;
+      if (!prevJump) ext.removeJumpSearch();
+    }
+  });
+
+  await check('definition.js が「まで」前置きの範囲句を解析し、定義0件法令で完了状態を維持すること', async () => {
+    const env = {
+      ids: ['Mp-At_1', 'Mp-At_2', 'Mp-At_3', 'Mp-At_4', 'Mp-At_5', 'Mp-At_6', 'Mp-At_7', 'Mp-At_8'],
+      cur: 1,
+      numToIdx: new Map([['1', 0], ['2', 1], ['3', 2], ['4', 3], ['5', 4], ['6', 5], ['7', 6], ['8', 7]]),
+      heads: [],
+      headIds: new Map(),
+      suppl: false
+    };
+    const scoped = ext._testDefinition.readDefScope('以下第五条まで及び第八条', env);
+    if (!scoped || scoped.join(',') !== 'Mp-At_2,Mp-At_3,Mp-At_4,Mp-At_5,Mp-At_8') {
+      throw new Error(`「まで及び」範囲解決が不正: ${scoped && scoped.join(',')}`);
+    }
+
+    const lawBody = document.querySelector('.LawBody');
+    const savedHtml = lawBody.innerHTML;
+    try {
+      lawBody.innerHTML = '<div class="_div_Article" id="Mp-At_1"><div class="_div_Paragraph" id="Mp-At_1-Pr_1"><p class="_div_ParagraphSentence">定義を含まない条文である。</p></div></div>';
+      ext.definitionExtractionCompleted = false;
+      ext.extractedLawId = '';
+      await ext.extractDefinitionsAsync();
+      if (!ext.definitionExtractionCompleted || ext.definitionMap.size !== 0) {
+        throw new Error(`定義0件抽出後の状態が不正: completed=${ext.definitionExtractionCompleted}, size=${ext.definitionMap.size}`);
+      }
+      // 2回目を呼んでも完了済みのまま再抽出し直さない（親法令読み込み世代を潰さない）
+      let completedDuringSecond = true;
+      const origRun = ext.runTaskInChunksPromise;
+      ext.runTaskInChunksPromise = async () => { completedDuringSecond = false; return { cancelled: false }; };
+      try {
+        await ext.extractDefinitionsAsync();
+      } finally {
+        ext.runTaskInChunksPromise = origRun;
+      }
+      if (!completedDuringSecond) throw new Error('定義0件の同一法令で extractDefinitionsAsync が再走査してしまった');
+      return '範囲末尾「まで」・定義0件ガードを確認';
+    } finally {
+      lawBody.innerHTML = savedHtml;
+      ext.definitionExtractionCompleted = false;
+      await ext.extractDefinitionsAsync();
+    }
+  });
+
+  await check('backref型 createTipActionButton の直接クリック・空白見出し・(イ)/(削除)・第一條保護・マウント済横書き・〇十/〇万・ジャンプ境界', async () => {
+    // 1. Direct onClick (targetId なし action='jump') が document capture delegator に飲み込まれず発火し、open は1回だけ開く
+    let directHits = 0;
+    const origOpen = window.open;
+    let openCount = 0;
+    window.open = () => { openCount++; };
+    try {
+      const jumpBtn = ext.createTipActionButton({ icon: 'jump', label: '本文へ', onClick: () => { directHits++; } });
+      document.body.appendChild(jumpBtn);
+      jumpBtn.click();
+      jumpBtn.remove();
+      if (directHits !== 1) throw new Error(`onClick が期待通り1回呼ばれなかった: ${directHits}`);
+
+      const openBtn = ext.createTipActionButton({ icon: 'open', label: '別タブ', url: 'https://laws.e-gov.go.jp/' });
+      document.body.appendChild(openBtn);
+      openBtn.click();
+      openBtn.remove();
+      if (openCount !== 1) throw new Error(`open ボタンで window.open が複数回呼ばれた: ${openCount}`);
+    } finally {
+      window.open = origOpen;
+    }
+
+    // 2. kanjiToArabic の「〇十」「〇万」「一万〇千五百」および definition.numberToKanji(10000)
+    if (ext.kanjiToArabic('〇十') !== '0' || ext.kanjiToArabic('〇万') !== '0' || ext.kanjiToArabic('一万〇千五百') !== '10500') {
+      throw new Error(`kanjiToArabic 境界値異常: ${ext.kanjiToArabic('〇十')}, ${ext.kanjiToArabic('〇万')}, ${ext.kanjiToArabic('一万〇千五百')}`);
+    }
+    if (ext.numberToKanji(10000) !== '一万') {
+      throw new Error(`numberToKanji(10000) が不正: ${ext.numberToKanji(10000)}`);
+    }
+
+    // 3. formatInlinePreview の空白見出しに幽霊全角スペースを付けないこと & convertLawTextToHorizontal 等
+    const prevHoriz = ext.settings.horizontal;
+    ext.settings.horizontal = true;
+    try {
+      const blankWrap = document.createElement('div');
+      blankWrap.innerHTML = '<div class="_div_ArticleTitle"><span>   </span></div><div class="_div_ArticleTitle"><span>　</span></div>';
+      ext.formatInlinePreview(blankWrap);
+      const blankHeadings = blankWrap.querySelectorAll('._div_ArticleTitle');
+      if (blankHeadings[0].textContent !== '' || blankHeadings[1].textContent !== '　') {
+        throw new Error(`空白見出しに不要な全角スペースが付加された: ${JSON.stringify([blankHeadings[0].textContent, blankHeadings[1].textContent])}`);
+      }
+
+      // 4. applyHorizontalConversion: 非数値号「イ」「削除」「（削除）」「の二」や「第一條」が誤変換されないこと
+      //    かつ .egov-ext-tooltip 内プレビューコンテナには変換が効き、アクションボタンは保護されること
+      const tipHost = document.createElement('div');
+      tipHost.className = 'egov-ext-tooltip';
+      const card = document.createElement('div');
+      card.className = 'egov-ext-preview-card';
+      card.innerHTML = `
+        <button class="egov-ext-tip-action-btn">第一条を開く</button>
+        <div class="_div_ItemTitle" id="h-katakana"><span>イ</span></div>
+        <div class="_div_ItemTitle" id="h-del"><span>削除</span></div>
+        <div class="_div_ItemTitle" id="h-delp"><span>（削除）</span></div>
+        <div class="_div_ItemTitle" id="h-branch"><span>の二</span></div>
+        <div class="paragraphtitle" id="h-oldarticle">第一條</div>
+        <div class="_div_ParagraphNum" id="h-pnum"><span>二</span></div>
+        <div class="_div_ParagraphSentence" id="h-psent">第一項の規定による。</div>
+      `;
+      tipHost.appendChild(card);
+      document.body.appendChild(tipHost);
+      try {
+        ext.applyHorizontalConversion(card);
+        if (card.querySelector('#h-katakana').textContent !== 'イ') throw new Error('カタカナ号「イ」が誤変換された');
+        if (card.querySelector('#h-del').textContent !== '削除') throw new Error('「削除」号が誤変換された');
+        if (card.querySelector('#h-delp').textContent !== '（削除）') throw new Error('「（削除）」号が誤変換された');
+        if (card.querySelector('#h-branch').textContent !== 'の二') throw new Error('「の二」号が誤変換された');
+        if (card.querySelector('#h-oldarticle').textContent !== '第１條') throw new Error(`舊字條見出しの変換が不正: ${card.querySelector('#h-oldarticle').textContent}`);
+        if (card.querySelector('#h-pnum').textContent !== '２') throw new Error(`マウント済みツールチップ内項番号が変換されなかった: ${card.querySelector('#h-pnum').textContent}`);
+        if (card.querySelector('#h-psent').textContent !== '第１項の規定による。') throw new Error('マウント済みツールチップ内本文が変換されなかった');
+        if (card.querySelector('.egov-ext-tip-action-btn').textContent !== '第一条を開く') throw new Error('ツールチップ内のアクションボタン文言が変換された');
+      } finally {
+        tipHost.remove();
+      }
+    } finally {
+      ext.settings.horizontal = prevHoriz;
+    }
+
+    // 5. jump.js: 「第一条」が「第一条の二」に誤爆しない、「附則1」が本則へ誤爆しない、「2 の 2」のスペース除去
+    const prevJump = ext.settings.jump;
+    const prevGlobal = ext.settings.global;
+    ext.settings.global = true;
+    ext.settings.jump = true;
+    const lawBody = document.querySelector('.LawBody');
+    const savedBody = lawBody.innerHTML;
+    try {
+      lawBody.innerHTML = `
+        <div class="_div_Article" id="Mp-At_1_2"><div class="_div_ArticleTitle">第一条の二</div><p>a</p></div>
+        <div class="_div_Article" id="Sp-At_1"><div class="_div_ArticleTitle">附則第一条</div><p>b</p></div>
+        <div class="_div_Article" id="Mp-At_2_2"><div class="_div_ArticleTitle">第二条の二</div><p>c</p></div>
+      `;
+      ext.setupJumpSearch();
+      const input = document.querySelector('#egov-ext-jump-container .egov-ext-jump-input');
+
+      input.value = '第一条';
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise(r => setTimeout(r, 20));
+      if (document.getElementById('Mp-At_1_2').classList.contains('egov-ext-jump-target')) {
+        throw new Error('「第一条」検索が「第一条の二」に誤爆した');
+      }
+
+      input.value = '附則1';
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise(r => setTimeout(r, 20));
+      if (!document.getElementById('Sp-At_1').classList.contains('egov-ext-jump-target')) {
+        throw new Error('「附則1」で附則第一条にジャンプしなかった');
+      }
+
+      input.value = '2 の 2';
+      input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise(r => setTimeout(r, 20));
+      if (!document.getElementById('Mp-At_2_2').classList.contains('egov-ext-jump-target')) {
+        throw new Error('「2 の 2」で第二条の二にジャンプしなかった');
+      }
+    } finally {
+      if (ext.cancelScrollPin) ext.cancelScrollPin();
+      if (ext._pendingSmoothScroll) ext._pendingSmoothScroll();
+      lawBody.innerHTML = savedBody;
+      ext.settings.jump = prevJump;
+      ext.settings.global = prevGlobal;
+      if (!prevJump) ext.removeJumpSearch();
+    }
+    return '直接クリック・空白見出し・非数値号・ツールチップ内変換・ジャンプ境界を確認';
+  });
+
+  await check('定義0件からの遅延DOM追加再抽出・参照キャッシュ非汚染・同一lawId別バージョンSPA遷移・並行handleDynamicContentのObserver保護', async () => {
+    const origHref = window.location.href;
+    const lawBody = document.querySelector('.LawBody');
+    const savedBody = lawBody.innerHTML;
+    const prevHoriz = ext.settings.horizontal;
+    const origObserver = ext.globalDOMObserver;
+    const origReconnect = ext.reconnectDOMObserver;
+    const origExtract = ext.extractDefinitionsAsync;
+    const origGetOrFetch = ext.getOrFetchArticlePreview;
+
+    try {
+      // 1. 定義0件抽出後に本文ブロックが遅延追加された場合、2回目で再抽出されること
+      lawBody.innerHTML = '<div class="_div_Article" id="Mp-At_1"><div class="_div_Paragraph" id="Mp-At_1-Pr_1"><p class="_div_ParagraphSentence">定義なし。</p></div></div>';
+      ext.definitionExtractionCompleted = false;
+      ext.extractedLawId = '';
+      ext.extractedLawKey = '';
+      ext.extractedBlockCount = 0;
+      await ext.extractDefinitionsAsync();
+      if (ext.definitionMap.size !== 0 || ext.extractedBlockCount < 1) {
+        throw new Error('初期0件抽出のブロック数が記録されていない');
+      }
+      const addedArt = document.createElement('div');
+      addedArt.className = '_div_Article';
+      addedArt.id = 'Mp-At_2';
+      addedArt.innerHTML = '<div class="_div_Paragraph" id="Mp-At_2-Pr_1"><p class="_div_ParagraphSentence">この法律において「新定義語」とは、追加された用語をいう。</p></div>';
+      lawBody.appendChild(addedArt);
+      await ext.extractDefinitionsAsync();
+      if (!ext.definitionMap.has('新定義語')) {
+        throw new Error('遅延追加後の再抽出で「新定義語」が抽出されなかった');
+      }
+
+      // 2. fetchAndPopulateExternalPreview が元キャッシュノードを直接破壊しないこと & disableCitations({ preservePreviewCache })
+      ext.settings.horizontal = true;
+      const cachedNode = document.createElement('div');
+      cachedNode.innerHTML = '<div class="_div_ParagraphSentence">第二条第一項の規定</div>';
+      ext.citationPreviewCache.set('129AC0000000089:Mp-At_999', cachedNode);
+      ext.getOrFetchArticlePreview = async () => cachedNode;
+      const extLink = document.createElement('a');
+      extLink.href = 'https://laws.e-gov.go.jp/law/129AC0000000089#Mp-At_999';
+      extLink.textContent = '民法第九百九十九条';
+      document.body.appendChild(extLink);
+      ext.attachTooltip(ext.referenceTooltip);
+      ext.referenceTooltip.show(extLink, document.createTextNode('読込中'), true);
+      await ext._testReferPopup.fetchAndPopulateExternalPreview(extLink, '129AC0000000089', 'Mp-At_999', '民法', '第九百九十九条');
+      if (cachedNode.textContent !== '第二条第一項の規定') {
+        throw new Error(`元キャッシュDOMが横書き変換で破壊された: ${cachedNode.textContent}`);
+      }
+      ext.referenceTooltip.hide(true);
+      extLink.remove();
+
+      const kDefault = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp-At_709', '第七百九条', '', '');
+      const kWithParent = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp-At_709', '第七百九条', '', '第二条');
+      if (kDefault !== '129AC0000000089:Mp-At_709' || kWithParent === kDefault) {
+        throw new Error(`親条文付きキャッシュキー分離が不正: ${kDefault} vs ${kWithParent}`);
+      }
+      ext.settings.horizontal = false;
+      const kNoH = ext.buildArticlePreviewCacheKey('129AC0000000089', 'Mp-At_709', '第七百九条', '', '');
+      ext.settings.horizontal = true;
+      if (kNoH === kDefault) {
+        throw new Error('横書きON/OFFでキャッシュキーが分離されていない');
+      }
+
+      ext.disableCitations({ preservePreviewCache: true });
+      if (!ext.citationPreviewCache.has('129AC0000000089:Mp-At_999')) {
+        throw new Error('preservePreviewCache=true なのにプレビューキャッシュが消去された');
+      }
+      ext.disableCitations();
+      if (ext.citationPreviewCache.has('129AC0000000089:Mp-At_999')) {
+        throw new Error('disableCitations() でプレビューキャッシュが消去されなかった');
+      }
+
+      // 3. 同一 lawId の別バージョン SPA 遷移で getLawPageKey と再適用が追従すること
+      window.history.pushState({}, '', '/law/415AC0000000057/20240401_505AC0000000053');
+      if (ext.definitionExtractionPromise) {
+        await ext.definitionExtractionPromise;
+      }
+      await new Promise(r => setTimeout(r, 150));
+      if (ext.extractedLawKey !== '/law/415AC0000000057/20240401_505AC0000000053') {
+        throw new Error(`同一lawId別リビジョン遷移で extractedLawKey が更新されていない: ${ext.extractedLawKey}`);
+      }
+
+      // 4. 古い非同期 handleDynamicContent が後から終わっても、新しい runId の globalDOMObserver を disconnect しないこと
+      const obsLog = [];
+      let obsConnected = true;
+      ext.globalDOMObserver = {
+        observe() { obsConnected = true; obsLog.push('observe'); },
+        disconnect() { obsConnected = false; obsLog.push('disconnect'); },
+        takeRecords: () => []
+      };
+      ext.reconnectDOMObserver = () => {
+        obsLog.push('reconnect');
+        ext.globalDOMObserver.observe();
+      };
+      let releaseRun1;
+      const run1Gate = new Promise(r => { releaseRun1 = r; });
+      let callNum = 0;
+      ext.extractDefinitionsAsync = async () => {
+        callNum++;
+        if (callNum === 1) await run1Gate;
+      };
+      const p1 = ext._testContent.handleDynamicContent(true);
+      await new Promise(r => setTimeout(r, 15));
+      await ext._testContent.handleDynamicContent(true);
+      const connectedAfterRun2 = obsConnected;
+      releaseRun1();
+      await p1;
+      if (!connectedAfterRun2 || !obsConnected) {
+        throw new Error(`古い handleDynamicContent の完了で globalDOMObserver が切断された (${obsLog.join(',')})`);
+      }
+    } finally {
+      window.history.replaceState({}, '', origHref);
+      ext.getOrFetchArticlePreview = origGetOrFetch;
+      ext.extractDefinitionsAsync = origExtract;
+      ext.globalDOMObserver = origObserver;
+      ext.reconnectDOMObserver = origReconnect;
+      ext.settings.horizontal = prevHoriz;
+      lawBody.innerHTML = savedBody;
+      ext.definitionExtractionCompleted = false;
+      await ext._testContent.handleDynamicContent(true);
+    }
+    return '遅延再抽出・キャッシュ保護・リビジョンSPA・Observer保護を確認';
   });
 
 

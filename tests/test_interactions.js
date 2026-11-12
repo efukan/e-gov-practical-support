@@ -2945,6 +2945,286 @@ async function check(name, fn) {
     return '遅延描画条文の差分API取得（Mp-At_3のみ）とリビジョンキャッシュ再利用を確認';
   });
 
+  await check('citation.js 非同期取得中の無効化およびSPA遷移による旧レスポンス破棄', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    let resolveDelayedInyo = null;
+    let inyoCallCount = 0;
+
+    window.fetch = async (url, opts) => {
+      if (url.includes('SelectLawRevisionData')) {
+        const body = JSON.parse(opts.body);
+        return {
+          ok: true,
+          json: async () => ({
+            result: { revision_list: [{ law_data_id: `${body.lawId}_01`, subRevision: '0', IsCurrentEnforcement: true }] }
+          })
+        };
+      }
+      if (url.includes('SelectInyoLawData')) {
+        inyoCallCount++;
+        const currentCall = inyoCallCount;
+        const body = JSON.parse(opts.body);
+        if (currentCall === 1 || currentCall === 2) {
+          return await new Promise((resolve) => {
+            resolveDelayedInyo = () => resolve({
+              ok: true,
+              json: async () => ({
+                result: {
+                  success: true,
+                  inyo_data: body.selTextList.map(id => ({
+                    selText: id,
+                    inyo_list: [{ law_id: '140AC0000000045', law_name: `旧法令${currentCall}`, path: '第十条', url: '/law/140AC0000000045#Mp-At_10' }]
+                  }))
+                }
+              })
+            });
+          });
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            result: {
+              success: true,
+              inyo_data: body.selTextList.map(id => ({
+                selText: id,
+                inyo_list: [{ law_id: '129AC0000000089', law_name: '新法令', path: '第一条', url: '/law/129AC0000000089#Mp-At_1' }]
+              }))
+            }
+          })
+        };
+      }
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+
+    // 1. 取得途中で無効化された場合、遅延到着したレスポンスでボタンを再生成しないこと
+    ext.disableCitations();
+    ext.settings = { ...ext.DEFAULT_SETTINGS, citation: true };
+    const p1 = ext.enableCitations();
+    await new Promise(r => setTimeout(r, 20));
+    ext.settings.citation = false;
+    ext.disableCitations();
+    if (resolveDelayedInyo) resolveDelayedInyo();
+    await p1;
+    if (window.document.querySelectorAll('.egov-ext-citation-btn').length !== 0) {
+      throw new Error('無効化後に完了した通信で被引用ボタンが挿入されました');
+    }
+
+    // 2. 取得途中で別法令へSPA遷移した場合、旧法令レスポンスを破棄すること
+    ext.settings.citation = true;
+    resolveDelayedInyo = null;
+    const p2 = ext.enableCitations();
+    await new Promise(r => setTimeout(r, 20));
+    window.history.pushState({}, '', '/law/329AC0000000089');
+    await ext.enableCitations();
+    if (resolveDelayedInyo) resolveDelayedInyo();
+    await p2;
+
+    const btnText = window.document.querySelector('.egov-ext-citation-btn')?.getAttribute('aria-label') || '';
+    const btns = window.document.querySelectorAll('.egov-ext-citation-btn').length;
+    if (btns === 0 || btnText.includes('旧法令2')) {
+      throw new Error(`SPA遷移後の被引用ボタン状態が不正です: btns=${btns}, label=${btnText}`);
+    }
+    return '無効化中・SPA遷移中の旧fetch結果の破棄を確認';
+  });
+
+  await check('annotations.js reload TDZ耐性と片側切断Rangeの安全判定', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    const origLoad = ext.loadAnnotations;
+    delete ext.loadAnnotations;
+    // loadAnnotations 未定義でも ReferenceError (TDZ) を起こさず安全に抜けること
+    ext.enableAnnotations(true);
+    ext.loadAnnotations = origLoad;
+
+    // startContainer は接続済み・endContainer だけ切断された Range を安全に false 判定すること
+    const art1 = window.document.querySelector('#Mp-At_1 ._div_ParagraphSentence');
+    const spanA = window.document.createElement('span');
+    spanA.textContent = '開始';
+    const spanB = window.document.createElement('span');
+    spanB.textContent = '終了';
+    art1.appendChild(spanA);
+    art1.appendChild(spanB);
+
+    const range = window.document.createRange();
+    range.setStart(spanA.firstChild, 0);
+    range.setEnd(spanB.firstChild, 2);
+    const ann = { q: '開始終了' };
+    if (!ext._testAnnotations.isRangeIntact(ann, range)) {
+      throw new Error('正常な接続済み Range が intact と判定されませんでした');
+    }
+    spanB.remove();
+    if (ext._testAnnotations.isRangeIntact(ann, range)) {
+      throw new Error('endContainer 切断後の Range が intact と誤判定されました');
+    }
+
+    // render 後も切断・孤立マーカーによって例外が発生しないこと
+    ext._testAnnotations.setState('415AC0000000057', [
+      { id: 'mk_orphan', k: 'text', p: 'Mp-At_1-Pr_1', q: '存在しない引用文字列XYZ', l: '第一条', c: 1, m: '' }
+    ]);
+    ext._testAnnotations.render();
+    if (!ext._testAnnotations.getOrphans().has('mk_orphan')) {
+      throw new Error('存在しない引用文字列が orphans に記録されませんでした');
+    }
+    return 'reload TDZ回避・endContainer切断検知・孤立マーカー耐性を確認';
+  });
+
+  await check('utils.js createTargetResolver / resolveTargetElement の短縮ID解決とミス時再構築抑止', async () => {
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">
+      <div class="_div_Article" id="Mp-Ch_1-At_50">
+        <div class="_div_Paragraph" id="Mp-Ch_1-At_50-Pr_1"><div>第50条本文</div></div>
+      </div>
+      <div class="_div_SupplProvision" id="415AC0000000057-Sp-20250401">
+        <div class="_div_Article" id="415AC0000000057-Sp-20250401-At_1"><div>改正附則第1条</div></div>
+      </div>
+      <div class="_div_SupplProvision" id="Sp-Ch_1">
+        <div class="_div_Article" id="Sp-Ch_1-At_2"><div>附則第2条</div></div>
+      </div>
+    </div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    let qsaCount = 0;
+    const origQsa = window.document.querySelectorAll.bind(window.document);
+    window.document.querySelectorAll = function(sel) {
+      qsaCount++;
+      return origQsa(sel);
+    };
+
+    const resolve = ext.createTargetResolver();
+    if (resolve('Mp-Ch_1-At_50')?.id !== 'Mp-Ch_1-At_50') {
+      throw new Error('完全一致IDを解決できませんでした');
+    }
+    if (resolve('Mp-At_50-Pr_1')?.id !== 'Mp-Ch_1-At_50-Pr_1') {
+      throw new Error('階層の抜けた短縮ID (Mp-At_50-Pr_1) を解決できませんでした');
+    }
+    if (resolve('Sp-At_2')?.id !== 'Sp-Ch_1-At_2') {
+      throw new Error('附則の短縮ID (Sp-At_2) を解決できませんでした');
+    }
+    if (resolve('415AC0000000057-Sp-At_1')?.id !== '415AC0000000057-Sp-20250401-At_1') {
+      throw new Error('改正附則の後方一致ID (415AC0000000057-Sp-At_1) を解決できませんでした');
+    }
+
+    const qsaAfterHits = qsaCount;
+    for (let i = 0; i < 10; i++) {
+      if (resolve(`Mp-At_${9000 + i}`) !== null) {
+        throw new Error('存在しないIDが誤一致しました');
+      }
+    }
+    if (qsaCount - qsaAfterHits > 2) {
+      throw new Error(`ミス時に querySelectorAll が過剰再実行されました: delta=${qsaCount - qsaAfterHits}`);
+    }
+
+    // 同一ターン内に追加された新規IDも解決できること
+    const extra = window.document.createElement('div');
+    extra.id = 'Mp-At_777';
+    window.document.querySelector('.LawBody').appendChild(extra);
+    if (ext.resolveTargetElement('Mp-At_777') !== extra) {
+      throw new Error('同一ターン内に追加された新規要素を解決できませんでした');
+    }
+    return `完全/短縮/新規ID解決および10連続ミス時 querySelectorAll 増分=${qsaCount - qsaAfterHits}回を確認`;
+  });
+
+  await check('content.js 高速レンダリング二分探索と style.css セレクタ妥当性', async () => {
+    const articles = Array.from({ length: 100 }, (_, idx) =>
+      `<article class="article _div_Article" id="Mp-At_${idx + 1}"><div class="paragraph" id="Mp-At_${idx + 1}-Pr_1"><div class="istitle"><span class="paragraphtitle">第${idx + 1}条　</span></div><div class="sentence">本文</div></div></article>`
+    ).join('\n');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${articles}</div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    let rectCalls = 0;
+    const origRect = window.HTMLElement.prototype.getBoundingClientRect;
+    const posMap = new WeakMap();
+    Array.from(window.document.querySelectorAll('article')).forEach((el, idx) => posMap.set(el, idx * 200));
+    window.HTMLElement.prototype.getBoundingClientRect = function() {
+      rectCalls++;
+      const y = posMap.get(this);
+      if (y !== undefined) {
+        const top = y - (window.scrollY || 0);
+        return { top, bottom: top + 120, left: 0, right: 800, width: 800, height: 120 };
+      }
+      return origRect.call(this);
+    };
+    window.scrollTo = () => {};
+
+    ext.settings = { ...ext.DEFAULT_SETTINGS, fastrender: false };
+    ext.applySettings();
+    Object.defineProperty(window, 'scrollY', { value: 10000, configurable: true, writable: true });
+    Object.defineProperty(window, 'pageYOffset', { value: 10000, configurable: true, writable: true });
+    rectCalls = 0;
+    ext.settings = { ...ext.DEFAULT_SETTINGS, fastrender: true };
+    ext.applySettings();
+
+    if (!window.document.body.classList.contains('egov-fastrender-enabled')) {
+      throw new Error('egov-fastrender-enabled クラスが付与されませんでした');
+    }
+    if (rectCalls === 0 || rectCalls > 30) {
+      throw new Error(`二分探索が機能していません: getBoundingClientRect 回数=${rectCalls}`);
+    }
+
+    const css = fs.readFileSync(path.join(ROOT, 'css/style.css'), 'utf8');
+    if (/body\.egov-fastrender-enabled[^}]*article\.law\b/.test(css)) {
+      throw new Error('巨大ルートコンテナ article.law に content-visibility が残っています');
+    }
+    if (!css.includes('._div_SupplProvision') || !css.includes('.TableStruct')) {
+      throw new Error('附則・別表テーブルの content-visibility 対象が不足しています');
+    }
+    return `100条DOMでの二分探索 getBoundingClientRect=${rectCalls}回・style.css対象確認`;
+  });
+
+  await check('大規模法令（200条・600超リンク）チャンク分割完走およびDOM復元整合性', async () => {
+    const parts = [];
+    for (let i = 1; i <= 200; i++) {
+      const refTarget = ((i % 20) + 1);
+      const def = i <= 5 ? `この法律において「大規模定義語${i}」とは、第${i}条の事項をいう。` : '';
+      parts.push(`<article class="article _div_Article" id="Mp-At_${i}">
+        <div class="_div_ArticleTitle"><span>第${i}条</span></div>
+        <div class="paragraph _div_Paragraph" id="Mp-At_${i}-Pr_1">
+          <div class="istitle"><span class="paragraphtitle">第${i}条　</span></div>
+          <div class="sentence"><span>${def}第${i}条（第${refTarget}条の括弧内解説）ただし、大規模定義語1並びに<a href="#Mp-At_${refTarget}-Pr_1">第${refTarget}条</a>及び<a href="/law/415AC0000000057#Mp-At_${refTarget}">同条</a>と<a href="/law/415AC0000000057#At_${refTarget}-Pr_1">短縮</a>を適用する。</span></div>
+        </div>
+      </article>`);
+    }
+    const html = `<!DOCTYPE html><html><body>
+      <div class="sidebar"><ul><li><a href="#Mp-At_1">第1条</a></li></ul></div>
+      <div class="main-content"><div class="LawBody">${parts.join('')}</div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    // 初期実行完了まで待機
+    const drain = async () => {
+      for (let g = 0; g < 200; g++) {
+        const active = ext.activeTasks ? Object.keys(ext.activeTasks).filter(k => Boolean(ext.activeTasks[k])) : [];
+        if (active.length === 0) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+      throw new Error('チャンクタスクが時間内に完了しませんでした');
+    };
+    await drain();
+
+    const title1 = window.document.querySelector('#Mp-At_1 ._div_ArticleTitle span').textContent;
+    const dimCount = window.document.querySelectorAll('.egov-ext-dimmed-text').length;
+    const conjCount = window.document.querySelectorAll('[class*="egov-conj"]').length;
+    const defCount = window.document.querySelectorAll('[class*="egov-definition"]').length;
+    const backrefBtn = window.document.querySelector('#Mp-At_2-Pr_1 .egov-ext-backref-btn');
+
+    if (!title1.includes('第１条')) throw new Error(`横書き未反映: ${title1}`);
+    if (dimCount < 200) throw new Error(`薄字化件数不足: ${dimCount}`);
+    if (conjCount < 200) throw new Error(`接続詞ハイライト不足: ${conjCount}`);
+    if (ext.definitionMap.size < 5 || defCount < 100) {
+      throw new Error(`定義語不足: map=${ext.definitionMap.size}, spans=${defCount}`);
+    }
+    if (!backrefBtn || !backrefBtn.textContent.includes('10')) {
+      throw new Error(`被参照カウント不整合: ${backrefBtn ? backrefBtn.textContent : 'なし'}`);
+    }
+
+    ext.restoreAllOriginalHTML();
+    const restoredTitle1 = window.document.querySelector('#Mp-At_1 ._div_ArticleTitle span').textContent;
+    const remaining = window.document.querySelectorAll('.egov-ext-dimmed-text, [class*="egov-conj"], [class*="egov-definition"]').length;
+    if (restoredTitle1 !== '第1条' || remaining !== 0) {
+      throw new Error(`復元不完全: title=${restoredTitle1}, remaining=${remaining}`);
+    }
+    return `200条完走（dim=${dimCount}, conj=${conjCount}, def=${defCount}, backref=${backrefBtn.textContent}）＆復元確認`;
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

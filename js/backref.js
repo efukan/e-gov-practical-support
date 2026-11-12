@@ -87,13 +87,27 @@ window.egovExt = window.egovExt || {};
    * @param {HTMLElement} container
    * @returns {Map<HTMLElement, Array<{sourceEl: HTMLElement, link: HTMLAnchorElement}>>}
    */
-  ext.buildBackrefIndex = function(container) {
-    /** @type {Map<HTMLElement, Array<{sourceEl: HTMLElement, link: HTMLAnchorElement}>>} */
-    const index = new Map();
-    if (!container) return index;
-    const links = ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(container, 'a[href]') : container.querySelectorAll('a[href]');
-    const currentPath = window.location.pathname.replace(/\/$/, '');
+  let backrefBuildGeneration = 0;
+  let buildingForLawId = null;
+  let buildingLinkCount = -1;
 
+  /**
+   * 相互参照のリンク群を走査してインデックスを構築し、ボタンを付け直す。
+   * 大量リンク時には runTaskInChunks でチャンク分割しメインスレッドの長時間ブロックを防ぐ。
+   * @param {HTMLElement} container
+   * @param {string|null} lawId
+   * @param {number} linkCount
+   * @param {number} gen
+   */
+  function collectBackrefLinks(container) {
+    if (ext.hasShadowRoots && ext.hasShadowRoots() && ext.deepQuerySelectorAll) {
+      return ext.deepQuerySelectorAll(container, 'a[href]');
+    }
+    return container.querySelectorAll('a[href]');
+  }
+
+  function appendBackrefEntriesFromLinks(links, index, resolveTarget, opts) {
+    const { currentPath, checkTip, checkSidebar } = opts;
     for (let i = 0; i < links.length; i++) {
       const a = links[i];
       const href = a.getAttribute('href') || '';
@@ -105,10 +119,10 @@ window.egovExt = window.egovExt || {};
       }
       if (!targetId) continue;
       // 拡張が出した吹き出しの中のリンク（括弧の薄字化などで包んだ span の中のリンクは本文なので数える）
-      if (a.closest('.egov-ext-tip')) continue;
-      if (ext.SIDEBAR_SELECTOR && a.closest(ext.SIDEBAR_SELECTOR)) continue; // 目次
+      if (checkTip && a.closest('.egov-ext-tip')) continue;
+      if (checkSidebar && ext.SIDEBAR_SELECTOR && a.closest(ext.SIDEBAR_SELECTOR)) continue; // 目次
 
-      const targetEl = ext.resolveTargetElement ? ext.resolveTargetElement(targetId) : document.getElementById(targetId);
+      const targetEl = resolveTarget(targetId);
       if (!targetEl || !targetEl.id || !PROVISION_ID_RE.test(targetEl.id)) continue;
       const sourceEl = closestProvision(a);
       if (!sourceEl || sourceEl === targetEl) continue;
@@ -123,6 +137,27 @@ window.egovExt = window.egovExt || {};
       }
       if (!entries.some(e => e.sourceEl === sourceEl)) entries.push({ sourceEl, link: a });
     }
+  }
+
+  ext.buildBackrefIndex = function(container) {
+    /** @type {Map<HTMLElement, Array<{sourceEl: HTMLElement, link: HTMLAnchorElement}>>} */
+    const index = new Map();
+    if (!container) return index;
+    const links = collectBackrefLinks(container);
+    const resolveTarget = ext.createTargetResolver
+      ? ext.createTargetResolver()
+      : (id) => (ext.resolveTargetElement ? ext.resolveTargetElement(id) : document.getElementById(id));
+    const checkTip = Boolean(container.closest && container.closest('.egov-ext-tip')) ||
+      Boolean(container.querySelector && container.querySelector('.egov-ext-tip'));
+    const checkSidebar = Boolean(ext.SIDEBAR_SELECTOR) && (
+      Boolean(container.closest && container.closest(ext.SIDEBAR_SELECTOR)) ||
+      Boolean(container.querySelector && container.querySelector(ext.SIDEBAR_SELECTOR))
+    );
+    appendBackrefEntriesFromLinks(links, index, resolveTarget, {
+      currentPath: window.location.pathname.replace(/\/$/, ''),
+      checkTip,
+      checkSidebar
+    });
     return index;
   };
 
@@ -356,21 +391,7 @@ window.egovExt = window.egovExt || {};
    * 同じ法令で、付けた印がまだ本文に残っていれば何もしない（e-Gov の描き直しで消えたら付け直す）
    * @param {boolean} [force=false] - true なら付け直す
    */
-  ext.enableBackrefs = function(force = false) {
-    if (!ext.settings || !ext.settings.global || !ext.settings.backref || !(ext.checkIfLawPage && ext.checkIfLawPage())) {
-      ext.disableBackrefs();
-      return;
-    }
-    const container = ext.getLawContainer ? ext.getLawContainer() : document.body;
-    const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : null;
-    // e-Gov は本文を少しずつ描くので、リンクの数が変わったら付け直す
-    const linkCount = container.getElementsByTagName('a').length;
-    const existing = container.querySelector('.' + BUTTON_CLASS);
-    if (!force && builtForLawId === lawId && linkCount === builtLinkCount && existing && existing.isConnected) return;
-
-    setupBackrefTooltip();
-    const index = ext.buildBackrefIndex(container);
-
+  function applyBackrefButtons(container, index) {
     // 印の付け外しで MutationObserver が本文の描き直しと取り違えないよう、その間は監視を止める
     const wasObserving = !!ext.globalDOMObserver;
     if (wasObserving) ext.globalDOMObserver.disconnect();
@@ -378,7 +399,7 @@ window.egovExt = window.egovExt || {};
       (ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(container, '.' + BUTTON_CLASS) : container.querySelectorAll('.' + BUTTON_CLASS))
         .forEach(btn => btn.remove());
       index.forEach((entries, label) => {
-        if (!label.parentNode) return;
+        if (!label.isConnected || !label.parentNode) return;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = BUTTON_CLASS;
@@ -394,6 +415,71 @@ window.egovExt = window.egovExt || {};
     } finally {
       if (wasObserving && ext.reconnectDOMObserver) ext.reconnectDOMObserver();
     }
+  }
+
+  ext.enableBackrefs = function(force = false) {
+    if (!ext.settings || !ext.settings.global || !ext.settings.backref || !(ext.checkIfLawPage && ext.checkIfLawPage())) {
+      ext.disableBackrefs();
+      return;
+    }
+    const container = ext.getLawContainer ? ext.getLawContainer() : document.body;
+    const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : null;
+    // e-Gov は本文を少しずつ描くので、リンクの数が変わったら付け直す
+    const linkCount = container.getElementsByTagName('a').length;
+    const existing = container.querySelector('.' + BUTTON_CLASS);
+    if (!force && builtForLawId === lawId && linkCount === builtLinkCount && existing && existing.isConnected) return;
+    if (!force && ext.activeTasks && ext.activeTasks.backref && buildingForLawId === lawId && linkCount === buildingLinkCount) return;
+
+    setupBackrefTooltip();
+    if (ext.cancelTask) ext.cancelTask('backref');
+    const gen = ++backrefBuildGeneration;
+    buildingForLawId = lawId;
+    buildingLinkCount = linkCount;
+
+    const links = collectBackrefLinks(container);
+    // リンク数が多い大規模法令ではチャンク分割してメインスレッドのブロックを回避する
+    if (links.length > 500 && ext.runTaskInChunks) {
+      const index = new Map();
+      const resolveTarget = ext.createTargetResolver
+        ? ext.createTargetResolver()
+        : (id) => (ext.resolveTargetElement ? ext.resolveTargetElement(id) : document.getElementById(id));
+      const checkTip = Boolean(container.closest && container.closest('.egov-ext-tip')) ||
+        Boolean(container.querySelector && container.querySelector('.egov-ext-tip'));
+      const checkSidebar = Boolean(ext.SIDEBAR_SELECTOR) && (
+        Boolean(container.closest && container.closest(ext.SIDEBAR_SELECTOR)) ||
+        Boolean(container.querySelector && container.querySelector(ext.SIDEBAR_SELECTOR))
+      );
+      const opts = {
+        currentPath: window.location.pathname.replace(/\/$/, ''),
+        checkTip,
+        checkSidebar
+      };
+      const linkSlices = [];
+      const SLICE_SIZE = 50;
+      for (let i = 0; i < links.length; i += SLICE_SIZE) {
+        linkSlices.push(Array.prototype.slice.call(links, i, i + SLICE_SIZE));
+      }
+      ext.runTaskInChunks('backref', linkSlices, (slice) => {
+        if (gen !== backrefBuildGeneration) return;
+        appendBackrefEntriesFromLinks(slice, index, resolveTarget, opts);
+      }, 1, (state) => {
+        if (buildingForLawId === lawId) {
+          buildingForLawId = null;
+          buildingLinkCount = -1;
+        }
+        if (state.cancelled || gen !== backrefBuildGeneration) return;
+        if (!ext.settings || !ext.settings.global || !ext.settings.backref) return;
+        applyBackrefButtons(container, index);
+        builtForLawId = lawId;
+        builtLinkCount = container.getElementsByTagName('a').length;
+      });
+      return;
+    }
+
+    const index = ext.buildBackrefIndex(container);
+    applyBackrefButtons(container, index);
+    buildingForLawId = null;
+    buildingLinkCount = -1;
     builtForLawId = lawId;
     builtLinkCount = linkCount;
   };
@@ -405,6 +491,8 @@ window.egovExt = window.egovExt || {};
    * 付けた印を取り除き、吹き出しを閉じる
    */
   ext.disableBackrefs = function() {
+    backrefBuildGeneration++;
+    if (ext.cancelTask) ext.cancelTask('backref');
     const wasObserving = !!ext.globalDOMObserver;
     if (wasObserving) ext.globalDOMObserver.disconnect();
     try {

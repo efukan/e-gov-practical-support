@@ -191,16 +191,25 @@ window.egovExt = window.egovExt || {};
     return next;
   }
 
+  let historyQueue = Promise.resolve();
+  function withHistoryLock(fn) {
+    const next = historyQueue.then(fn, fn);
+    historyQueue = next.catch(() => {});
+    return next;
+  }
+
   /**
    * 検索語を履歴の先頭に加える（同じ語は先頭へ移す）
    * @param {string} query
    * @returns {Promise<string[]>} 保存後の履歴
    */
-  async function addSearchHistory(query) {
-    const q = String(query || '').trim();
-    const list = await loadSearchHistory();
-    if (!q) return list;
-    return saveSearchHistory([q].concat(list.filter(item => item !== q)));
+  function addSearchHistory(query) {
+    return withHistoryLock(async () => {
+      const q = String(query || '').trim();
+      const list = await loadSearchHistory();
+      if (!q) return list;
+      return saveSearchHistory([q].concat(list.filter(item => item !== q)));
+    });
   }
 
   /**
@@ -208,9 +217,11 @@ window.egovExt = window.egovExt || {};
    * @param {string} query
    * @returns {Promise<string[]>} 保存後の履歴
    */
-  async function removeSearchHistory(query) {
-    const list = await loadSearchHistory();
-    return saveSearchHistory(list.filter(item => item !== query));
+  function removeSearchHistory(query) {
+    return withHistoryLock(async () => {
+      const list = await loadSearchHistory();
+      return saveSearchHistory(list.filter(item => item !== query));
+    });
   }
 
   const STAR_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'
@@ -425,29 +436,85 @@ window.egovExt = window.egovExt || {};
     /** いま開いているタブが e-Gov の条文ページで、マーカー・メモがオンか */
     let annotationsAvailable = false;
 
+    function extractLawIdFromTabUrl(url) {
+      if (!url) return null;
+      if (ext.getLawIdFromUrl) return ext.getLawIdFromUrl(url);
+      const m = url.match(/^https?:\/\/laws\.e-gov\.go\.jp\/(?:law\/([0-9A-Za-z_]+)|document\?(?:[^#]*&)?law[Ii]d=([0-9A-Za-z_]+))/i);
+      return m ? (m[1] || m[2]).toUpperCase() : null;
+    }
+
+    async function resolveTargetLawTab() {
+      try {
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (activeTab && extractLawIdFromTabUrl(activeTab.url)) {
+          return activeTab;
+        }
+        if (IS_TAB_VIEW && chrome.tabs.getCurrent) {
+          try {
+            const selfTab = await chrome.tabs.getCurrent();
+            if (selfTab && typeof selfTab.openerTabId === 'number' && chrome.tabs.get) {
+              const opener = await chrome.tabs.get(selfTab.openerTabId);
+              if (opener && extractLawIdFromTabUrl(opener.url)) {
+                return opener;
+              }
+            }
+          } catch (err) {}
+        }
+        if (IS_TAB_VIEW) {
+          const urlPatterns = [
+            'https://laws.e-gov.go.jp/law/*',
+            'https://laws.e-gov.go.jp/document*',
+            'http://laws.e-gov.go.jp/law/*',
+            'http://laws.e-gov.go.jp/document*'
+          ];
+          let lawTabs = [];
+          try {
+            lawTabs = (await chrome.tabs.query({ currentWindow: true, url: urlPatterns })) || [];
+          } catch (err) {}
+          lawTabs = lawTabs.filter(t => t && extractLawIdFromTabUrl(t.url));
+          if (lawTabs.length === 0) {
+            try {
+              const allLawTabs = (await chrome.tabs.query({ url: urlPatterns })) || [];
+              lawTabs = allLawTabs.filter(t => t && extractLawIdFromTabUrl(t.url));
+            } catch (err) {}
+          }
+          if (lawTabs.length > 0) {
+            lawTabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0));
+            return lawTabs[0];
+          }
+        }
+      } catch (e) {}
+      return null;
+    }
+
+    let annotationRenderSeq = 0;
+
     /**
      * いま開いているタブの法令のマーカー・メモを一覧にする。
      * 本文の中で見つからなかったもの（改正などで文が変わった可能性）は、条文ページに聞いて印を付ける
      */
     async function renderAnnotations() {
+      const seq = ++annotationRenderSeq;
       annotationsAvailable = false;
       annotationsSection.hidden = true;
       if (!ext.loadAnnotations || !annotationsSection) return;
-      let tab = null;
-      try {
-        [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      } catch (e) {}
-      const match = tab && tab.url && tab.url.match(/^https?:\/\/laws\.e-gov\.go\.jp\/law\/([0-9A-Za-z_]+)/);
+      const tab = await resolveTargetLawTab();
+      const lawId = tab ? extractLawIdFromTabUrl(tab.url) : null;
       const settings = ext.loadSettings ? await ext.loadSettings() : {};
-      if (!match || !settings.global || !settings.marker) return;
-      const lawId = match[1].toUpperCase();
+      const globalInput = document.getElementById('feature-global');
+      const markerInput = document.getElementById('feature-marker');
+      const globalOn = globalInput ? globalInput.checked : !!settings.global;
+      const markerOn = markerInput ? markerInput.checked : !!settings.marker;
+      if (seq !== annotationRenderSeq || !lawId || !globalOn || !markerOn) return;
       const list = await ext.loadAnnotations(lawId);
+      if (seq !== annotationRenderSeq) return;
 
       let orphans = new Map();
       try {
         const status = await chrome.tabs.sendMessage(tab.id, { type: 'EGOV_ANNOTATION_STATUS' });
         if (status && status.lawId === lawId && Array.isArray(status.orphans)) orphans = new Map(status.orphans);
       } catch (e) {}
+      if (seq !== annotationRenderSeq) return;
 
       annotationsAvailable = true;
       annotationList.textContent = '';
@@ -487,6 +554,14 @@ window.egovExt = window.egovExt || {};
 
         open.addEventListener('click', async () => {
           try { await chrome.tabs.sendMessage(tab.id, { type: 'EGOV_GOTO_ANNOTATION', id: ann.id }); } catch (e) {}
+          if (IS_TAB_VIEW && typeof tab.id === 'number') {
+            if (typeof tab.windowId === 'number' && chrome.windows && chrome.windows.update) {
+              try { await chrome.windows.update(tab.windowId, { focused: true }); } catch (e) {}
+            }
+            if (chrome.tabs && chrome.tabs.update) {
+              try { await chrome.tabs.update(tab.id, { active: true }); } catch (e) {}
+            }
+          }
           window.close();
         });
         li.appendChild(open);
@@ -748,11 +823,33 @@ window.egovExt = window.egovExt || {};
     // 検索欄の上にあるので、開いたままだと検索とお気に入りが下へ押し出される。開閉は覚えず、毎回閉じた状態から始める
 
     await Promise.all([
-      ext.initSettingsUI({ allTabs: false, syncFromStorage: false }),
+      ext.initSettingsUI({ allTabs: true, syncFromStorage: true }),
       renderFavorites(),
       renderAnnotations(),
       renderNotesLink()
     ]);
+
+    ['feature-global', 'feature-marker'].forEach(id => {
+      const input = document.getElementById(id);
+      if (input) {
+        input.addEventListener('change', () => {
+          renderAnnotations();
+        });
+      }
+    });
+    if (ext.onAnnotationsChanged) {
+      ext.onAnnotationsChanged(() => {
+        renderAnnotations();
+        renderNotesLink();
+      });
+    }
+    if (chrome.storage && chrome.storage.onChanged) {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'sync' && changes && changes.egovSettings) {
+          renderAnnotations();
+        }
+      });
+    }
 
     const openOptionsBtn = document.getElementById('open-options');
     if (openOptionsBtn) {

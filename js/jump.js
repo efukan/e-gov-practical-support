@@ -162,12 +162,16 @@ window.egovExt = window.egovExt || {};
       const isSuppl = /附|ふそく|付則/.test(raw);
       const prefix = isSuppl ? 'Sp' : 'Mp';
 
-      // 数字部分の正規化（全角→半角）
+      // 数字部分の正規化（全角→半角、空白除去、漢数字→半角算用数字）
       let normalized = ext.toHalfWidthArabic ? ext.toHalfWidthArabic(raw) : raw;
+      normalized = normalized.replace(/\s+/g, '');
       normalized = normalized.replace(/^(附則?|付則?|本則?)/, '');
       normalized = normalized.replace(/[第条條]/g, '');
       normalized = normalized.replace(/(-|の|ー|−|—|_)/g, '_');
-      normalized = normalized.trim();
+      normalized = normalized.trim().replace(/^_+|_+$/g, '');
+      if (ext.kanjiToArabic) {
+        normalized = normalized.replace(/[〇一二三四五六七八九十百千万億兆]+/g, m => ext.kanjiToArabic(m));
+      }
 
       if (!normalized) return null;
 
@@ -220,21 +224,59 @@ window.egovExt = window.egovExt || {};
 
       // 3. 条見出しテキストによるフォールバック探索
       // （IDが特殊な法令や古い形式法令に対応）
-      const kanjiNum = ext.toKanjiNumber ? ext.toKanjiNumber(normalized) : '';
-      const searchTerms = [
-        `第${normalized}条`,
-        `第${normalized}條`,
-        kanjiNum ? `第${kanjiNum}条` : '',
-        kanjiNum ? `第${kanjiNum}條` : '',
-        isSuppl ? `附則第${normalized}条` : '',
-        isSuppl && kanjiNum ? `附則第${kanjiNum}条` : ''
-      ].filter(Boolean);
+      const termSet = new Set();
+      if (/^[0-9]+(?:_[0-9]+)*$/.test(normalized)) {
+        const parts = normalized.split('_').filter(Boolean);
+        const buildClause = (nums, unit) => `第${nums[0]}${unit}${nums.slice(1).map(p => 'の' + p).join('')}`;
+        const variants = [parts];
+        if (ext.toFullWidthArabic) {
+          variants.push(parts.map(p => ext.toFullWidthArabic(p)));
+        }
+        if (ext.toKanjiNumber) {
+          const kParts = parts.map(p => ext.toKanjiNumber(p));
+          if (kParts.every(Boolean)) variants.push(kParts);
+        }
+        variants.forEach(nums => {
+          ['条', '條'].forEach(unit => {
+            const c = buildClause(nums, unit);
+            if (isSuppl) {
+              termSet.add(`附則${c}`);
+            } else {
+              termSet.add(c);
+            }
+          });
+        });
+      } else {
+        const kanjiNum = ext.toKanjiNumber ? ext.toKanjiNumber(normalized) : '';
+        (isSuppl
+          ? [
+              `附則第${normalized}条`,
+              `附則第${normalized}條`,
+              kanjiNum ? `附則第${kanjiNum}条` : '',
+              kanjiNum ? `附則第${kanjiNum}條` : ''
+            ]
+          : [
+              `第${normalized}条`,
+              `第${normalized}條`,
+              kanjiNum ? `第${kanjiNum}条` : '',
+              kanjiNum ? `第${kanjiNum}條` : ''
+            ]
+        ).filter(Boolean).forEach(t => termSet.add(t));
+      }
+      const searchTerms = Array.from(termSet);
 
       const titles = document.querySelectorAll('._div_ArticleTitle, .ArticleTitle, .paragraphtitle');
       for (const title of titles) {
+        if (!isVisible(title)) continue;
+        if (ext.SELF_UI_SELECTOR && title.closest && title.closest(ext.SELF_UI_SELECTOR)) continue;
         const txt = title.textContent.replace(/\s+/g, '');
-        if (searchTerms.some(term => txt === term || txt.startsWith(term))) {
-          return title.closest('._div_Article, Article') || title;
+        if (searchTerms.some(term => {
+          if (txt === term) return true;
+          if (!txt.startsWith(term)) return false;
+          const tail = txt.slice(term.length);
+          return !/^[の0-9０-９〇一二三四五六七八九十百千]/.test(tail);
+        })) {
+          return title.closest('._div_Article, .Article, Article') || title;
         }
       }
 
@@ -410,7 +452,7 @@ window.egovExt = window.egovExt || {};
     while (p && !(p.id && /(?:^|-)At_[0-9_]+(?:-|$)/.test(p.id))) p = p.parentElement;
     if (!p) return '';
     const m = p.id.match(/(?:^|-)At_([0-9_]+)(?:-|$)/);
-    const toKanji = ext.numberToKanji || String;
+    const toKanji = ext.arabicToKanji || ext.numberToKanji || String;
     const nums = m[1].split('_').map(Number);
     let label = `第${toKanji(nums[0])}条` + nums.slice(1).map(n => `の${toKanji(n)}`).join('');
     if (/-Sp(?:-|$)/.test(p.id)) label = '附則' + label;

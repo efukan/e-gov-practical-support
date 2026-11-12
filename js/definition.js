@@ -71,6 +71,7 @@ window.egovExt = window.egovExt || {};
    */
   function numberToKanji(n) {
     if (!n) return '〇';
+    if (n >= 10000 && ext.arabicToKanji) return ext.arabicToKanji(n);
     const digits = '〇一二三四五六七八九';
     let out = '';
     let rest = n;
@@ -334,12 +335,11 @@ window.egovExt = window.egovExt || {};
       if (!it) return null;
       carry = carry || (env.suppl && rest.startsWith('附則'));
       rest = rest.slice(it.len);
-      if (first && fromHere && from === null && rest === 'まで') {
+      if (first && fromHere && from === null && rest.startsWith('まで')) {
         // 「以下第三項まで」「以下附則第五条まで」：宣言のある条から、その条まで
         const to = it.bare ? env.cur : it.at;
         if (to === null) return null;
         from = env.cur;
-        rest = 'まで';
         it.at = to;
         it.bare = false;
       }
@@ -704,13 +704,12 @@ window.egovExt = window.egovExt || {};
       }
       return g;
     };
-    const nodes = ext.deepQuerySelectorAll(container, '[id*="At_"]');
-    for (let i = 0; i < nodes.length; i++) {
-      const id = nodes[i].id;
-      if (!/-At_[0-9_]+$/.test(id) || !UNIT_ID_RE.test(id)) continue;
+    const registerNode = (el) => {
+      const id = el.id;
+      if (!id || id.indexOf('At_') < 0 || !/-At_[0-9_]+$/.test(id) || !UNIT_ID_RE.test(id)) return;
       const info = parseUnitId(id);
       const g = getGroup(info.group);
-      if (g.idToIdx.has(id)) continue;
+      if (g.idToIdx.has(id)) return;
       g.idToIdx.set(id, g.ids.length);
       if (!g.numToIdx.has(info.articleNum)) g.numToIdx.set(info.articleNum, g.ids.length);
       g.ids.push(id);
@@ -718,7 +717,23 @@ window.egovExt = window.egovExt || {};
         const list = g.headIds.get(h.key);
         if (list) list.push(id); else g.headIds.set(h.key, [id]);
       });
-    }
+    };
+    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+    const walk = (root) => {
+      const children = root.children;
+      if (!children) return;
+      for (let i = 0; i < children.length; i++) {
+        const el = children[i];
+        const tag = el.tagName;
+        if (tag === 'SPAN' || tag === 'A' || tag === 'BUTTON' || tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'TEXTAREA' || tag === 'BR' || tag === 'RT' || tag === 'RP') {
+          continue;
+        }
+        if (el.id) registerNode(el);
+        if (el.firstElementChild) walk(el);
+        if (hasShadows && el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(container);
     return groups;
   }
 
@@ -842,6 +857,23 @@ window.egovExt = window.egovExt || {};
   ext.extractedLawId = '';
 
   /**
+   * 抽出完了時の法令ページキー（リビジョン・クエリ含む）とブロック数
+   * @type {string}
+   */
+  ext.extractedLawKey = '';
+  ext.extractedBlockCount = 0;
+
+  function getDefinitionLawKey() {
+    if (ext.getLawPageKey) return ext.getLawPageKey(window.location.href) || '';
+    return ext.getLawIdFromUrl ? (ext.getLawIdFromUrl(window.location.href) || '') : '';
+  }
+
+  function getDefinitionBlockCount(root) {
+    if (!root || !root.querySelectorAll) return 0;
+    return root.querySelectorAll('._div_Article, .Article, ._div_Paragraph, .Paragraph').length;
+  }
+
+  /**
    * 号の Column 定義の 1 列目（定義される語そのもの）→ その定義。
    * 本文の下線は付けず（乗せても同じ号が出るだけ）、定義している箇所として色を付ける
    * @type {WeakMap<Element, Object>}
@@ -935,9 +967,17 @@ window.egovExt = window.egovExt || {};
    */
   ext.extractDefinitionsAsync = async function() {
     const currentLawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : '';
+    const currentLawKey = getDefinitionLawKey();
+    const containerEl = ext.getLawContainer ? ext.getLawContainer() : document.body;
+    const currentBlockCount = getDefinitionBlockCount(containerEl);
 
-    // 既に同一法令で抽出が完了している場合は再抽出不要
-    if (ext.definitionExtractionCompleted && ext.extractedLawId === currentLawId && ext.definitionMap.size > 0) {
+    // 既に同一法令ページで抽出が完了しており、0件のままDOM増加もなければ再抽出不要
+    if (
+      ext.definitionExtractionCompleted &&
+      ext.extractedLawId === currentLawId &&
+      ext.extractedLawKey === currentLawKey &&
+      ((ext.definitionMap && ext.definitionMap.size > 0) || currentBlockCount <= (ext.extractedBlockCount || 0))
+    ) {
       return;
     }
 
@@ -946,13 +986,23 @@ window.egovExt = window.egovExt || {};
       return ext.definitionExtractionPromise;
     }
 
+    const startGen = definitionGeneration;
     ext.definitionExtractionCompleted = false;
-    ext.definitionExtractionPromise = (async () => {
+    const selfPromise = (async () => {
       try {
         // 横書き表記変換（分割して少しずつ進む）が終わってから読む。途中で読むと、変換前の
         // 「第一号被保険者」を語にしてしまい、変換後の本文（「第１号被保険者」）と一致しない。
         // 宣言の位置もずれる。大きな法令では待ちきれないので、下で変換後の形も語として足す
         if (ext.waitForTasks) await ext.waitForTasks(['horizontal_leaf', 'horizontal_item', 'horizontal_para']);
+
+        // 待機中に設定無効化・世代更新・別法令ページ遷移が起きた場合は結果を破棄して終了
+        if (
+          startGen !== definitionGeneration ||
+          (ext.settings && (!ext.settings.global || !ext.settings.definition)) ||
+          getDefinitionLawKey() !== currentLawKey
+        ) {
+          return;
+        }
 
         const defsByTerm = new Map();
         const list = [];
@@ -1022,15 +1072,34 @@ window.egovExt = window.egovExt || {};
             const site = { start: d.start + 1, end: d.end - 1, def };
             if (sites) sites.push(site); else newDeclSites.set(block, [site]);
           }
-        }, 500);
+        }, 150);
         if (state1 && state1.cancelled) {
           ext.definitionExtractionCompleted = false;
           return;
         }
 
         // 2. 号の 2 列（「用語｜意義」）で定義された語
-        const items = ext.deepQuerySelectorAll(container, '.item, .subitem, .Item, ._div_ItemSentence, [class*="_div_Subitem"]')
-          .filter(el => el.id ? UNIT_ID_RE.test(el.id) : true);
+        // 大規模DOMでの [class*="_div_Subitem"] 全体走査を避け、'tem' を含むクラスだけ matches() 検証する
+        const items = [];
+        const hasShadowsForItems = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+        const collectItems = (root) => {
+          const children = root.children;
+          if (!children) return;
+          for (let i = 0; i < children.length; i++) {
+            const el = children[i];
+            const tag = el.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA' || tag === 'SVG' || tag === 'BUTTON') continue;
+            const cls = typeof el.className === 'string' ? el.className : '';
+            if (cls.includes('tem') && el.matches && el.matches('.item, .subitem, .Item, ._div_ItemSentence, [class*="_div_Subitem"]')) {
+              if (!el.id || UNIT_ID_RE.test(el.id)) {
+                items.push(el);
+              }
+            }
+            if (el.firstElementChild) collectItems(el);
+            if (hasShadowsForItems && el.shadowRoot) collectItems(el.shadowRoot);
+          }
+        };
+        collectItems(container);
         const state2 = await ext.runTaskInChunksPromise('definitionExtract', items, (item) => {
           const cols = readColumns(item);
           if (!cols) return;
@@ -1071,7 +1140,7 @@ window.egovExt = window.egovExt || {};
             if (!firstDef) firstDef = def;
           }
           if (firstDef) newTermCells.set(cols.termEl, firstDef);
-        }, 500);
+        }, 150);
         if (state2 && state2.cancelled) {
           ext.definitionExtractionCompleted = false;
           return;
@@ -1106,6 +1175,8 @@ window.egovExt = window.egovExt || {};
 
         ext.definitionExtractionCompleted = true;
         ext.extractedLawId = currentLawId;
+        ext.extractedLawKey = currentLawKey;
+        ext.extractedBlockCount = getDefinitionBlockCount(container);
         ext.log('Extraction complete (async). Total terms extracted:', ext.definitionMap.size, list.length);
 
         // 政令・省令なら、親の法律の定義語を後から足す（自分の定義語の表示は待たせない）
@@ -1113,11 +1184,14 @@ window.egovExt = window.egovExt || {};
         scheduleParentDefinitions(definitionGeneration, currentLawId, container);
       } finally {
         paragraphCountCache = null;
-        ext.definitionExtractionPromise = null;
+        if (ext.definitionExtractionPromise === selfPromise) {
+          ext.definitionExtractionPromise = null;
+        }
       }
     })();
 
-    return ext.definitionExtractionPromise;
+    ext.definitionExtractionPromise = selfPromise;
+    return selfPromise;
   };
 
   /* ------------------------------------------------------------------ */
@@ -1507,6 +1581,12 @@ window.egovExt = window.egovExt || {};
   let cachedBuckets = null;
   let cachedBucketsSize = -1;
   let cachedBucketsKeySet = new Set();
+  let cachedTermCheckRe = null;
+  let cachedTermSearchRe = null;
+
+  function escapeRegExpDef(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
 
   /**
    * 抽出された定義語を安全にハイライト処理する関数（非同期チャンク分割版）
@@ -1521,7 +1601,7 @@ window.egovExt = window.egovExt || {};
       return;
     }
 
-    // 定義語セットが変化していない場合はキャッシュ済みバケットを再利用する
+    // 定義語セットが変化していない場合はキャッシュ済みバケットと正規表現を再利用する
     let needsRebuild = !cachedBuckets || cachedBucketsSize !== ext.definitionMap.size;
     if (!needsRebuild) {
       for (const term of ext.definitionMap.keys()) {
@@ -1536,17 +1616,32 @@ window.egovExt = window.egovExt || {};
       // 語の頭の 1 字ごとに、長い語から順に並べる（同じ位置では長い語を先に試す）
       cachedBuckets = new Map();
       cachedBucketsKeySet = new Set();
+      const allTerms = [];
       ext.definitionMap.forEach((_, term) => {
         if (!term) return;
         cachedBucketsKeySet.add(term);
+        allTerms.push(term);
         const head = term[0];
         const arr = cachedBuckets.get(head);
         if (arr) arr.push(term); else cachedBuckets.set(head, [term]);
       });
       cachedBuckets.forEach(arr => arr.sort((a, b) => b.length - a.length));
       cachedBucketsSize = ext.definitionMap.size;
+
+      // V8正規表現エンジンで未一致区間を一気にスキップするための結合パターンを構築
+      if (allTerms.length > 0 && allTerms.length <= 600) {
+        allTerms.sort((a, b) => b.length - a.length);
+        const pattern = allTerms.map(escapeRegExpDef).join('|');
+        cachedTermCheckRe = new RegExp(pattern);
+        cachedTermSearchRe = new RegExp(pattern, 'g');
+      } else {
+        cachedTermCheckRe = null;
+        cachedTermSearchRe = null;
+      }
     }
     const buckets = cachedBuckets;
+    const termCheckRe = cachedTermCheckRe;
+    const termSearchRe = cachedTermSearchRe;
 
     const container = targetContainer || ext.getLawContainer();
     const blocks = ext.collectLeafBlocks(container, targetContainer);
@@ -1625,12 +1720,18 @@ window.egovExt = window.egovExt || {};
     const processHighlight = (block) => {
       const blockText = block.textContent;
       if (!blockText) return;
-      // 候補の頭の字が 1 つも無ければ何もしない
-      let hasCandidate = false;
-      for (let i = 0; i < blockText.length; i++) {
-        if (buckets.has(blockText[i])) { hasCandidate = true; break; }
+      const hasDecl = declSites.has(block);
+      const isCellDef = !hasDecl && !(termCheckRe && termCheckRe.test(blockText)) ? Boolean(cellDefOfBlock(block)) : false;
+      if (termCheckRe) {
+        if (!hasDecl && !termCheckRe.test(blockText) && !isCellDef) return;
+      } else if (!isCellDef) {
+        // 候補の頭の字が 1 つも無ければ何もしない
+        let hasCandidate = false;
+        for (let i = 0; i < blockText.length; i++) {
+          if (buckets.has(blockText[i])) { hasCandidate = true; break; }
+        }
+        if (!hasCandidate) return;
       }
-      if (!hasCandidate) return;
 
       const unit = locateUnit(block);
       const info = unit ? parseUnitId(unit.id) : null;
@@ -1662,18 +1763,36 @@ window.egovExt = window.egovExt || {};
           }
         }
       });
+      if (sites.length > 1) {
+        sites.sort((a, b) => a.start - b.start);
+      }
 
       // ブロック全体の文字列の上で、塗る範囲を先に決める。語がテキストノードをまたぐことがある
       // （e-Gov は「第一号被保険者」の「第一号」を号への参照リンクにするので、<a>第１号</a>被保険者 になる）
-      const charNode = new Int32Array(full.length);
-      nodes.forEach((n, k) => charNode.fill(k, n.start, n.start + n.node.nodeValue.length));
+      const singleNode = nodes.length === 1;
+      const charNode = singleNode ? null : new Int32Array(full.length);
+      if (!singleNode) {
+        nodes.forEach((n, k) => charNode.fill(k, n.start, n.start + n.node.nodeValue.length));
+      }
       const usable = (k) => !nodes[k].skip && !nodes[k].cellDef;
 
       /** @type {{start: number, end: number, def: Object, kind: 'word'|'decl', term: string}[]} */
       const ranges = [];
       let i = 0;
+      let nextSiteIdx = 0;
       while (i < full.length) {
-        if (!usable(charNode[i])) { i++; continue; }
+        if (termSearchRe) {
+          while (nextSiteIdx < sites.length && sites[nextSiteIdx].end <= i) nextSiteIdx++;
+          const siteNext = nextSiteIdx < sites.length ? Math.max(i, sites[nextSiteIdx].start) : full.length;
+          termSearchRe.lastIndex = i;
+          const m = termSearchRe.exec(full);
+          const termNext = m ? m.index : full.length;
+          const nextPos = Math.min(siteNext, termNext);
+          if (nextPos >= full.length) break;
+          i = nextPos;
+        }
+        const k0 = singleNode ? 0 : charNode[i];
+        if (!usable(k0)) { i++; continue; }
         // 鉤括弧の宣言の中：定義している箇所の印
         const site = sites.length ? sites.find(x => i >= x.start && i < x.end) : null;
         if (site) {
@@ -1690,10 +1809,14 @@ window.egovExt = window.egovExt || {};
             const end = i + term.length;
             let ok = true;
             let inLink = false;
-            for (let j = i; j < end; j++) {
-              const k = charNode[j];
-              if (!usable(k)) { ok = false; break; }
-              if (nodes[k].inLink) inLink = true;
+            if (singleNode) {
+              inLink = nodes[0].inLink;
+            } else {
+              for (let j = i; j < end; j++) {
+                const k = charNode[j];
+                if (!usable(k)) { ok = false; break; }
+                if (nodes[k].inLink) inLink = true;
+              }
             }
             if (!ok) continue;
             // 宣言の括弧の中（「建築物」とは）は語そのものなので塗らない
@@ -1802,10 +1925,14 @@ window.egovExt = window.egovExt || {};
    * DOM の巻き戻しは content.js が3機能ぶんをまとめて1回だけ実行する。
    */
   ext.disableDefinitionHighlighting = function() {
+    definitionGeneration++;
     ext.cancelTask('definitionHighlight');
     ext.cancelTask('definitionExtract');
     ext.definitionExtractionCompleted = false;
     ext.definitionExtractionPromise = null;
+    ext.extractedLawId = '';
+    ext.extractedLawKey = '';
+    ext.extractedBlockCount = 0;
     if (ext.definitionTooltip) {
       ext.definitionTooltip.hide(true);
     }
@@ -1960,8 +2087,16 @@ window.egovExt = window.egovExt || {};
         body.className = 'egov-ext-tip-body';
 
         const clone = def.element.cloneNode(true);
-        // クローンから引用ボタンなどの自作UI要素を除去
+        // クローンから引用ボタンなどの自作UI要素および元本文とのID/name重複を除去
         clone.querySelectorAll('.egov-ext-citation-btn, [class*="citation-btn"], .egov-ext-backref-btn, .egov-ext-note-flag').forEach(btn => btn.remove());
+        if (clone.removeAttribute) {
+          clone.removeAttribute('id');
+          clone.removeAttribute('name');
+        }
+        clone.querySelectorAll('[id], [name]').forEach(el => {
+          el.removeAttribute('id');
+          el.removeAttribute('name');
+        });
         // 項の前置きで宣言された語は、その項の文だけを出す（新しい表示では号が項の中に入れ子で、
         // 残すと第二条の 35 号がまるごと出る）
         if (def.leadOnly) {

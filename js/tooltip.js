@@ -86,6 +86,8 @@ window.egovExt = window.egovExt || {};
     let showTimer = null;
     /** @type {number|null} */
     let hideTimer = null;
+    /** @type {number|null} */
+    let clearTimer = null;
     /** 現在ツールチップを開いているアンカー要素 @type {HTMLElement|null} */
     let currentAnchor = null;
     /** 現在表示待機中のアンカー要素 @type {HTMLElement|null} */
@@ -97,6 +99,7 @@ window.egovExt = window.egovExt || {};
     function clearTimers() {
       if (showTimer !== null) { clearTimeout(showTimer); showTimer = null; }
       if (hideTimer !== null) { clearTimeout(hideTimer); hideTimer = null; }
+      if (clearTimer !== null) { clearTimeout(clearTimer); clearTimer = null; }
     }
 
     /**
@@ -199,6 +202,14 @@ window.egovExt = window.egovExt || {};
           showTimer = null;
           pendingAnchor = null;
 
+          // アンカーがDOMから切り離されていた場合、無効座標(10px, 10px等)に表示されるのを防ぐ
+          if (!anchor || (anchor.nodeType === 1 && !anchor.isConnected)) {
+            if (currentAnchor && currentAnchor !== anchor) {
+              instance.hide();
+            }
+            return;
+          }
+
           // 遅延評価: 実際に表示する直前までDOM構築やAPIリクエストを一切行わない
           let resolvedContent = contentOrResolver;
           if (typeof contentOrResolver === 'function') {
@@ -270,6 +281,7 @@ window.egovExt = window.egovExt || {};
         pendingAnchor = null;
         if (showTimer !== null) { clearTimeout(showTimer); showTimer = null; }
         if (hideTimer !== null) { clearTimeout(hideTimer); hideTimer = null; }
+        if (clearTimer !== null) { clearTimeout(clearTimer); clearTimer = null; }
 
         const doHide = () => {
           hideTimer = null;
@@ -278,6 +290,13 @@ window.egovExt = window.egovExt || {};
             currentAnchor.removeAttribute('aria-describedby');
             currentAnchor = null;
           }
+          // CSSフェードアウト(約140〜180ms)完了後にDOMを解放する
+          clearTimer = setTimeout(() => {
+            clearTimer = null;
+            if (!el.classList.contains('visible')) {
+              scroller.textContent = '';
+            }
+          }, 200);
           // 子ツールチップも連動して閉じる
           children.forEach(c => c.hide(true));
         };

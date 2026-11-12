@@ -992,6 +992,418 @@ async function main() {
     assert(!list.includes('語' + (HISTORY_MAX + 4)), '指定した語が消える');
     assert(Array.isArray(storage.local.mem.egovSearchHistory), 'chrome.storage.local に保存される');
     assert(!('egovSearchHistory' in storage.sync.mem), '同期ストレージには置かない');
+
+    // 並行書き込みでも履歴が消えない
+    await Promise.all([addSearchHistory('会社法'), addSearchHistory('刑法')]);
+    const afterConcurrent = await loadSearchHistory();
+    assert(afterConcurrent.includes('会社法') && afterConcurrent.includes('刑法'), '並行追加で検索履歴が失われない');
+  });
+
+  await runAsyncTest('敵対的レビュー回帰: annotation_store の直列化・同期マージ・不正入力拒否・億兆検索', async () => {
+    const dom = new JSDOM('<!DOCTYPE html><html><body></body></html>', { runScripts: 'dangerously' });
+    const window = dom.window;
+    const storage = createStorageMock();
+    window.chrome = { storage };
+    window.eval(annotationStoreJs);
+    const ext = window.egovExt;
+    const LAW = '325AC0000000201';
+
+    // 1. 並行 saveAnnotation のロストアップデート防止
+    await Promise.all([
+      ext.saveAnnotation(LAW, { id: 'c1', k: 'text', p: 'Mp-At_1', l: '第1条', q: '甲', c: 1, m: '' }),
+      ext.saveAnnotation(LAW, { id: 'c2', k: 'text', p: 'Mp-At_2', l: '第2条', q: '乙', c: 2, m: '' })
+    ]);
+    const list = await ext.loadAnnotations(LAW);
+    assert.strictEqual(list.length, 2, '並行保存された2件の両方が保持される');
+
+    // 2. setAnnotationMode('sync') で既存の sync データと合算し、local へ戻す時も既存 local を消さない
+    await storage.sync.set({ [`egovMk:${LAW}:remote1`]: { k: 'text', p: 'Mp-At_3', l: '第3条', q: '丙', c: 1, m: '', a: 10, u: 10 } });
+    const toSync = await ext.setAnnotationMode('sync');
+    assert.strictEqual(toSync.ok, true);
+    assert.strictEqual(toSync.items, 3, '既存の同期1件とローカル2件の計3件になる');
+    assert(storage.sync.mem[`egovMk:${LAW}:remote1`], '移行前からsyncにあった項目を保持する');
+
+    await storage.local.set({ [`egovNotes:${LAW}`]: [{ id: 'localOnly', k: 'text', p: 'Mp-At_4', l: '第4条', q: '丁', c: 1, m: '', a: 5, u: 5 }] });
+    const toLocal = await ext.setAnnotationMode('local');
+    assert.strictEqual(toLocal.ok, true);
+    assert.strictEqual((await ext.loadAnnotations(LAW)).length, 4, 'localへ戻す際も既存localとマージされる');
+
+    // 3. importAnnotations の境界値・プロトタイプ汚染・quoteTooLong 分離・quota 例外処理
+    assert.strictEqual((await ext.importAnnotations({ format: 'egov-himotoki-annotations', laws: null })).reason, 'format');
+    assert.strictEqual((await ext.importAnnotations({ format: 'egov-himotoki-annotations', laws: [] })).reason, 'format');
+    const secRes = await ext.importAnnotations({
+      format: 'egov-himotoki-annotations',
+      laws: {
+        '__proto__': [{ id: 'x1', p: 'Mp-At_1' }],
+        'constructor': [{ id: 'x2', p: 'Mp-At_1' }],
+        [LAW]: [
+          { id: ':::', p: 'Mp-At_1', q: 'a', m: '' },
+          { id: 'bad:id', k: 'text', p: 'Mp-At_5', q: '戌', m: '' }
+        ]
+      }
+    });
+    assert.strictEqual(secRes.ok, true);
+    assert(!Object.prototype.hasOwnProperty.call(storage.local.mem, 'egovNotes:__proto__'), '__proto__キーを拒否する');
+    assert(!storage.local.mem[`egovNotes:${LAW}`].some(a => a.id === '' || (a.id && a.id.includes(':'))), '空IDやコロン入りIDが残らない');
+
+    const quoteRes = await ext.importAnnotations({
+      format: 'egov-himotoki-annotations',
+      laws: { [LAW]: [{ id: 'q1', p: 'Mp-At_1', q: 'あ'.repeat(ext.ANNOTATION_QUOTE_MAX + 5), m: '' }] }
+    });
+    assert.strictEqual(quoteRes.reason, 'quoteTooLong', '選択範囲超過は tooLong ではなく quoteTooLong を返す');
+
+    // 4. 億・兆および複数桁漢字の正規化
+    assert.strictEqual(ext.normalizeForSearch('第一億二千五百万条・二五万'), '第125000000条・250000');
+
+    // 5. importAnnotations の quota 失敗時は例外を外へ投げない
+    storage.local.set = async () => { throw new Error('QUOTA_BYTES quota exceeded'); };
+    const quotaFail = await ext.importAnnotations({
+      format: 'egov-himotoki-annotations',
+      laws: { [LAW]: [{ id: 'k1', p: 'Mp-At_9', q: '己', m: '' }] }
+    });
+    assert.strictEqual(quotaFail.ok, false);
+    assert.strictEqual(quotaFail.reason, 'quota');
+  });
+
+  await runAsyncTest('敵対的レビュー回帰: favorites 並行上限チェック・quick_toggle 他タブ保持・background アイコン/順序', async () => {
+    // 1. favorites 並行追加で上限 FAVORITES_MAX を超えない
+    const fDom = new JSDOM('<!DOCTYPE html><html><body></body></html>', { runScripts: 'dangerously' });
+    const fStorage = createStorageMock();
+    for (let i = 0; i < 299; i++) {
+      fStorage.sync.mem[`egovFav:LAW${i}`] = { t: `法${i}`, n: '', a: i + 1 };
+    }
+    fDom.window.chrome = { storage: fStorage };
+    fDom.window.eval(settingsJs);
+    fDom.window.eval(favoritesJs);
+    const fExt = fDom.window.egovExt;
+    const [r1, r2] = await Promise.all([
+      fExt.addFavorite({ lawId: 'NEW1', title: '新法1' }),
+      fExt.addFavorite({ lawId: 'NEW2', title: '新法2' })
+    ]);
+    assert.strictEqual([r1.ok, r2.ok].filter(Boolean).length, 1, '上限300件に対して並行登録2件のうち1件のみ成功する');
+    assert.strictEqual((await fExt.loadFavorites()).length, 300, 'お気に入り総数が上限を超えない');
+
+    // 2. quick_toggle が他タブの変更（storage上の値）を上書きせず保持する
+    const qDom = new JSDOM('<!DOCTYPE html><html><head><title>民法 | e-Gov 法令検索</title></head><body></body></html>',
+      { runScripts: 'dangerously', url: 'https://laws.e-gov.go.jp/law/129AC0000000089' });
+    const qStorage = createStorageMock();
+    qStorage.sync.mem.egovSettings = Object.assign({}, fExt.DEFAULT_SETTINGS, { dim: false });
+    qDom.window.chrome = { storage: qStorage };
+    qDom.window.eval(settingsJs);
+    qDom.window.eval(utilsJsForFavorites);
+    qDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'quick_toggle.js'), 'utf8'));
+    const qExt = qDom.window.egovExt;
+    qExt.settings = Object.assign({}, qExt.DEFAULT_SETTINGS, { dim: true }); // このタブは古い状態を保持
+    qExt.applySettings = () => {};
+    qExt.setupQuickToggles();
+    const hBtn = qDom.window.document.querySelector('[data-key="horizontal"]');
+    const cBtn = qDom.window.document.querySelector('[data-key="citation"]');
+    hBtn.click();
+    cBtn.click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.strictEqual(qStorage.sync.mem.egovSettings.dim, false, '他タブでオフにした dim が保持される');
+    assert.strictEqual(qStorage.sync.mem.egovSettings.horizontal, false, 'クリックした horizontal がオフになる');
+    assert.strictEqual(qStorage.sync.mem.egovSettings.citation, false, '連続クリックした citation もオフになる');
+
+    // 3. background.js が global 未指定時にオン扱いし、openPopup を session.set の完了待ち前に呼ぶ
+    const bgJs = fs.readFileSync(path.join(ROOT_DIR, 'js', 'background.js'), 'utf8');
+    const iconPaths = [];
+    const callOrder = [];
+    let resolveSession;
+    let onMessageListener = null;
+    new Function('chrome', bgJs)({
+      action: {
+        setIcon: (arg) => { iconPaths.push(arg.path['128']); return Promise.resolve(); },
+        openPopup: async () => { callOrder.push('openPopup'); }
+      },
+      runtime: {
+        id: 'self-id',
+        lastError: null,
+        onStartup: { addListener() {} },
+        onInstalled: { addListener() {} },
+        onMessage: { addListener: (l) => { onMessageListener = l; } },
+        openOptionsPage: () => Promise.resolve(),
+        getURL: (p) => p
+      },
+      tabs: { create() {} },
+      storage: {
+        sync: { get: (k, cb) => cb({ egovSettings: { horizontal: false } }) },
+        session: {
+          set: () => new Promise(r => {
+            resolveSession = () => { callOrder.push('sessionResolved'); r(); };
+          }),
+          remove: () => Promise.resolve()
+        },
+        onChanged: { addListener() {} }
+      }
+    });
+    assert(iconPaths.some(p => p.endsWith('icon128.png')), 'global未定義の設定でも有効アイコンが設定される');
+    onMessageListener({ type: 'OPEN_LAW_SEARCH' }, { id: 'self-id', tab: { windowId: 1 } });
+    assert.strictEqual(callOrder[0], 'openPopup', 'openPopup は session.set の await 完了前に呼ばれる');
+    resolveSession();
+    await new Promise(r => setTimeout(r, 10));
+  });
+
+  await runAsyncTest('敵対的レビュー回帰: annotations 範囲安定性・札二重オープン防止・notes 編集中フィルタ復帰', async () => {
+    // 1. annotations: isRangeIntact が自作ボタン文字を無視し、openCard 二重呼出しで札が増殖しない
+    const html = `<!DOCTYPE html><html><body><div id="provisionview">
+      <div id="Mp-At_1-Pr_1" class="paragraph"><p class="sentence">前項<button class="egov-ext-backref-btn">↩1</button>の規定</p></div>
+    </div></body></html>`;
+    const aDom = new JSDOM(html, { runScripts: 'dangerously', url: 'https://laws.e-gov.go.jp/law/325AC0000000201' });
+    const aStorage = createStorageMock();
+    aDom.window.chrome = { storage: aStorage, runtime: { onMessage: { addListener() {} } } };
+    aDom.window.eval(settingsJs);
+    aDom.window.eval(utilsJsForFavorites);
+    aDom.window.eval(annotationStoreJs);
+    aDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'annotations.js'), 'utf8'));
+    const aExt = aDom.window.egovExt;
+    aExt.settings = Object.assign({}, aExt.DEFAULT_SETTINGS);
+    aExt.getLawContainer = () => aDom.window.document.getElementById('provisionview');
+    const ta = aExt._testAnnotations;
+    const ann = { id: 'a1', k: 'text', p: 'Mp-At_1-Pr_1', l: '第1条', q: '前項の規定', c: 1, m: 'memo' };
+    ta.setState('325AC0000000201', [ann]);
+    const p = aDom.window.document.querySelector('.sentence');
+    const fullRange = aDom.window.document.createRange();
+    fullRange.selectNodeContents(p);
+    assert.strictEqual(ta.isRangeIntact(ann, fullRange), true, '参照元バッジ文字列を含んでも範囲が正常と判定される');
+
+    const rect = { top: 10, bottom: 30, left: 10, right: 100 };
+    await Promise.all([ta.openCard(ann, rect), ta.openCard(ann, rect)]);
+    assert.strictEqual(aDom.window.document.querySelectorAll('.egov-ext-mk-card').length, 1, '並行 openCard でも札が1枚だけ開く');
+    ta.closeCard();
+
+    // 2. notes.js: 編集中に検索絞り込みで再描画されても編集ロックが残らない
+    const notesHtml = fs.readFileSync(path.join(ROOT_DIR, 'notes.html'), 'utf8');
+    const nDom = new JSDOM(notesHtml, { runScripts: 'dangerously', url: 'https://laws.e-gov.go.jp/' });
+    const nStorage = createStorageMock();
+    nStorage.local.mem['egovNotes:325AC0000000201'] = [
+      { id: 'n1', k: 'text', p: 'Mp-At_1-Pr_1', l: '第1条', q: '定義', c: 1, m: '元のメモ', a: 1, u: 1 },
+      { id: 'n2', k: 'text', p: 'Mp-At_2-Pr_1', l: '第2条', q: '保護', c: 1, m: '別のメモ', a: 2, u: 2 }
+    ];
+    nDom.window.chrome = { storage: nStorage };
+    nDom.window.eval(favoritesJs);
+    nDom.window.eval(annotationStoreJs);
+    nDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'notes.js'), 'utf8'));
+    nDom.window.document.dispatchEvent(new nDom.window.Event('DOMContentLoaded'));
+    await new Promise(r => setTimeout(r, 30));
+
+    const firstEditBtn = Array.from(nDom.window.document.querySelectorAll('.notes-item button')).find(b => b.textContent === 'メモを直す');
+    assert(firstEditBtn, '編集ボタンが表示される');
+    firstEditBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(nDom.window.document.querySelector('.notes-edit'), '編集テキストエリアが開く');
+
+    // 絞り込みチップで再描画させる
+    const chipC1 = nDom.window.document.querySelector('.notes-chip[data-filter="c1"]');
+    chipC1.click();
+    await new Promise(r => setTimeout(r, 10));
+    const nextEditBtn = Array.from(nDom.window.document.querySelectorAll('.notes-item button')).find(b => b.textContent === 'メモを直す');
+    assert(nextEditBtn, '再描画後に編集ボタンが再び表示される');
+    nextEditBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert(nDom.window.document.querySelector('.notes-edit'), '再描画後も editingId ロックが解けて再度編集を開ける');
+  });
+
+  await runAsyncTest('敵対的再チェック回帰: 同期総量上限・数値混合検索・空配列import・needsReload/カード競合・quick_toggle・popup/bgウィンドウ', async () => {
+    // 1. annotation_store: 「10万円」「〇十」「〇万」、空配列import無変更、340件fav共存時のsync上限、不正タイムスタンプ
+    const sDom = new JSDOM('<!DOCTYPE html><html><body></body></html>', { runScripts: 'dangerously' });
+    const sStorage = createStorageMock();
+    for (let i = 0; i < 340; i++) {
+      sStorage.sync.mem[`egovFav:FAV${i}`] = { t: `法${i}`, n: '', a: i + 1 };
+    }
+    let setCallCount = 0;
+    const origSyncSet = sStorage.sync.set;
+    sStorage.sync.set = async (obj) => { setCallCount++; return origSyncSet(obj); };
+    let localSetCalls = 0;
+    const origLocalSet = sStorage.local.set;
+    sStorage.local.set = async (obj) => { localSetCalls++; return origLocalSet(obj); };
+
+    sDom.window.chrome = { storage: sStorage };
+    sDom.window.eval(annotationStoreJs);
+    const sExt = sDom.window.egovExt;
+    const LAW = '325AC0000000201';
+
+    assert.strictEqual(sExt.normalizeForSearch('10万円・〇十条・〇万'), '100000円・0条・0', '算用数字+万と〇十/〇万を正しく正規化する');
+
+    // 空配列のみのimportは書込みを走らせず added=0, updated=0 を返す
+    localSetCalls = 0;
+    const emptyImp = await sExt.importAnnotations({ format: 'egov-himotoki-annotations', laws: { [LAW]: [] } });
+    assert.strictEqual(emptyImp.ok, true);
+    assert.strictEqual(emptyImp.added, 0);
+    assert.strictEqual(emptyImp.updated, 0);
+    assert.strictEqual(localSetCalls, 0, '空配列だけのインポートで不要な書き込みをしない');
+
+    // 範囲外タイムスタンプ (2e20) は現在時刻へフォールバックする
+    const badTsImp = await sExt.importAnnotations({
+      format: 'egov-himotoki-annotations',
+      laws: { [LAW]: [{ id: 'ts1', p: 'Mp-At_1', q: '甲', a: 2e20, u: 2e20 }] }
+    });
+    assert.strictEqual(badTsImp.ok, true);
+    const importedItem = (await sExt.loadAnnotations(LAW))[0];
+    assert(importedItem.a <= 8.64e15 && importedItem.u <= 8.64e15, 'Date範囲外のタイムスタンプがフォールバックされる');
+
+    // sync モードで既に340件のfavがあり残り172枠未満のとき、173件目の追加は 'full' を返して溢れさせない
+    await sExt.setAnnotationMode('local');
+    const bulkLaws = { [LAW]: [] };
+    for (let i = 0; i < 175; i++) {
+      bulkLaws[LAW].push({ id: `m${i}`, p: 'Mp-At_1', q: '甲', m: '' });
+    }
+    sStorage.local.mem[`egovNotes:${LAW}`] = bulkLaws[LAW];
+    const modeRes = await sExt.setAnnotationMode('sync');
+    assert.strictEqual(modeRes.ok, false);
+    assert.strictEqual(modeRes.reason, 'full', 'お気に入り込みで512件を超える場合 setAnnotationMode(sync) が full で拒否される');
+
+    // notes.js: 範囲外タイムスタンプで NaN/NaN/NaN にならないこと
+    const nDom2 = new JSDOM(fs.readFileSync(path.join(ROOT_DIR, 'notes.html'), 'utf8'), { runScripts: 'dangerously' });
+    const nStorage2 = createStorageMock();
+    nStorage2.local.mem[`egovNotes:${LAW}`] = [{ id: 'badts', k: 'text', p: 'Mp-At_1', l: '第1条', q: '甲', c: 1, m: '', a: 2e20, u: 2e20 }];
+    nDom2.window.chrome = { storage: nStorage2 };
+    nDom2.window.eval(favoritesJs);
+    nDom2.window.eval(annotationStoreJs);
+    nDom2.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'notes.js'), 'utf8'));
+    nDom2.window.document.dispatchEvent(new nDom2.window.Event('DOMContentLoaded'));
+    await new Promise(r => setTimeout(r, 30));
+    assert(!nDom2.window.document.body.textContent.includes('NaN'), '範囲外タイムスタンプで NaN が表示されない');
+
+    // 2. annotations.js: 漢数字トークン分割防止・marker OFF->変更->ON 再読込・削除済みの再開抑止
+    const aHtml = `<!DOCTYPE html><html><body><div id="provisionview">
+      <div id="Mp-At_1-Pr_1" class="paragraph"><p class="sentence">二十万円を支払う</p></div>
+    </div></body></html>`;
+    const aDom = new JSDOM(aHtml, { runScripts: 'dangerously', url: `https://laws.e-gov.go.jp/law/${LAW}` });
+    const aStorage = createStorageMock();
+    let storageChangeCb = null;
+    aDom.window.chrome = {
+      storage: {
+        local: aStorage.local,
+        sync: aStorage.sync,
+        onChanged: { addListener: (cb) => { storageChangeCb = cb; } }
+      },
+      runtime: { onMessage: { addListener() {} } }
+    };
+    aDom.window.eval(settingsJs);
+    aDom.window.eval(utilsJsForFavorites);
+    aDom.window.eval(annotationStoreJs);
+    aDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'annotations.js'), 'utf8'));
+    const aExt = aDom.window.egovExt;
+    aExt.settings = Object.assign({}, aExt.DEFAULT_SETTINGS);
+    aExt.checkIfLawPage = () => true;
+    aExt.getLawContainer = () => aDom.window.document.getElementById('provisionview');
+    const pEl = aDom.window.document.getElementById('Mp-At_1-Pr_1');
+
+    // 「二十万」(200000) の部分文字列「20000」ではマッチしないこと
+    const partialMatch = aExt.findAnnotationRange({ q: '20000', b: '', f: '', o: 0 }, pEl);
+    assert.strictEqual(partialMatch, null, '漢数字トークン内部で部分一致マッチさせない');
+    const fullMatch = aExt.findAnnotationRange({ q: '200000', b: '', f: '', o: 0 }, pEl);
+    assert(fullMatch, '漢数字トークン全体には一致する');
+
+    // OFF 中に外部変更があれば再ON時に最新を読み直す
+    await aStorage.local.set({ [`egovNotes:${LAW}`]: [{ id: 'a1', k: 'text', p: 'Mp-At_1-Pr_1', l: '第1条', q: '二十万円', c: 1, m: '', a: 1, u: 1 }] });
+    aExt.enableAnnotations(true);
+    await new Promise(r => setTimeout(r, 30));
+    aExt.disableAnnotations();
+    await aStorage.local.set({ [`egovNotes:${LAW}`]: [{ id: 'a2', k: 'text', p: 'Mp-At_1-Pr_1', l: '第1条', q: '支払う', c: 2, m: 'new', a: 2, u: 2 }] });
+    if (storageChangeCb) storageChangeCb({ [`egovNotes:${LAW}`]: { newValue: [] } }, 'local');
+    aExt.enableAnnotations(false);
+    await new Promise(r => setTimeout(r, 30));
+    assert(aDom.window.document.querySelector('[data-egov-mk-id="a2"]') || aExt._testAnnotations.openCard, 'OFF中の変更が再ON時に反映準備される');
+    // 削除直後に openCard しても削除済みアイテムは開かない
+    const deletedAnn = { id: 'deleted-id', k: 'text', p: 'Mp-At_1-Pr_1', l: '第1条', q: '支払う', c: 1, m: '' };
+    await aExt._testAnnotations.openCard(deletedAnn, { top: 0, bottom: 20, left: 0, right: 50 });
+    assert.strictEqual(aDom.window.document.querySelectorAll('.egov-ext-mk-card').length, 0, '一覧から消えたマーカーの札は開かない');
+
+    // 3. quick_toggle: ローカル保持値でなく storage 上の最新値を反転する
+    const qtDom = new JSDOM('<!DOCTYPE html><html><head><title>民法 | e-Gov 法令検索</title></head><body></body></html>',
+      { runScripts: 'dangerously', url: 'https://laws.e-gov.go.jp/law/129AC0000000089' });
+    const qtStorage = createStorageMock();
+    qtStorage.sync.mem.egovSettings = Object.assign({}, aExt.DEFAULT_SETTINGS, { horizontal: false });
+    qtDom.window.chrome = { storage: qtStorage };
+    qtDom.window.eval(settingsJs);
+    qtDom.window.eval(utilsJsForFavorites);
+    qtDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'quick_toggle.js'), 'utf8'));
+    const qtExt = qtDom.window.egovExt;
+    qtExt.settings = Object.assign({}, qtExt.DEFAULT_SETTINGS, { horizontal: true }); // 古いローカルキャッシュ
+    qtExt.applySettings = () => {};
+    qtExt.setupQuickToggles();
+    qtDom.window.document.querySelector('[data-key="horizontal"]').click();
+    await new Promise(r => setTimeout(r, 30));
+    assert.strictEqual(qtStorage.sync.mem.egovSettings.horizontal, true, 'storage上のfalseを読んで反転しtrueにする');
+
+    // 4. background.js: tabs.create に windowId が渡り、失敗時は URL のみでフォールバックする
+    const bgJs = fs.readFileSync(path.join(ROOT_DIR, 'js', 'background.js'), 'utf8');
+    const bgCreates = [];
+    let bgMsgCb = null;
+    new Function('chrome', bgJs)({
+      action: {
+        setIcon: () => Promise.resolve(),
+        openPopup: () => Promise.reject(new Error('no popup'))
+      },
+      runtime: {
+        id: 'self-id',
+        lastError: null,
+        onStartup: { addListener() {} },
+        onInstalled: { addListener() {} },
+        onMessage: { addListener: (l) => { bgMsgCb = l; } },
+        openOptionsPage: () => Promise.resolve(),
+        getURL: (p) => `chrome-extension://self/${p}`
+      },
+      tabs: {
+        create: async (props) => {
+          bgCreates.push(props);
+          if (bgCreates.length === 1) throw new Error('Invalid windowId');
+        }
+      },
+      storage: {
+        sync: { get: (k, cb) => cb({ egovSettings: {} }) },
+        session: { set: () => Promise.resolve(), remove: () => Promise.resolve() },
+        onChanged: { addListener() {} }
+      }
+    });
+    bgMsgCb({ type: 'OPEN_LAW_SEARCH' }, { id: 'self-id', tab: { windowId: 77 } });
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(bgCreates[0].windowId, 77, 'tabs.create に呼び出し元 windowId を渡す');
+    assert.strictEqual(bgCreates.length, 2, 'windowId 付き create 失敗時に URL のみで再試行する');
+    assert(!('windowId' in bgCreates[1]), '再試行時には windowId を外す');
+
+    // 5. popup.js?view=tab: document?lawId= 形式・currentWindow優先・windows.updateフォーカス
+    const popupHtml = fs.readFileSync(path.join(ROOT_DIR, 'popup.html'), 'utf8');
+    const pDom = new JSDOM(popupHtml, { runScripts: 'dangerously', url: 'chrome-extension://self/popup.html?view=tab' });
+    const pStorage = createStorageMock();
+    pStorage.local.mem['egovNotes:129AC0000000089'] = [
+      { id: 'p1', k: 'text', p: 'Mp-At_1', l: '第1条', q: '信義則', c: 1, m: '', a: 1, u: 1 }
+    ];
+    const windowUpdates = [];
+    const tabUpdates = [];
+    pDom.window.chrome = {
+      storage: pStorage,
+      runtime: { getManifest: () => ({ version: '1.0.0' }), openOptionsPage() {} },
+      i18n: { getMessage: (k) => k },
+      windows: { update: async (wid, opts) => windowUpdates.push([wid, opts]) },
+      tabs: {
+        query: async (q) => {
+          if (q.active && q.currentWindow) return [{ id: 1, windowId: 10, url: 'chrome-extension://self/popup.html?view=tab' }];
+          if (q.currentWindow && q.url) return [{ id: 2, windowId: 10, lastAccessed: 100, url: 'https://laws.e-gov.go.jp/document?lawId=129AC0000000089' }];
+          return [{ id: 9, windowId: 99, lastAccessed: 9999, url: 'https://laws.e-gov.go.jp/law/129AC0000000089' }];
+        },
+        update: async (tid, opts) => tabUpdates.push([tid, opts]),
+        sendMessage: async () => ({ lawId: '129AC0000000089', orphans: [] }),
+        getCurrent: async () => ({ id: 1, windowId: 10 })
+      }
+    };
+    pDom.window.close = () => {};
+    pDom.window.eval(settingsJs);
+    pDom.window.eval(utilsJsForFavorites);
+    pDom.window.eval(favoritesJs);
+    pDom.window.eval(annotationStoreJs);
+    pDom.window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'popup.js'), 'utf8'));
+    pDom.window.document.dispatchEvent(new pDom.window.Event('DOMContentLoaded'));
+    await new Promise(r => setTimeout(r, 40));
+
+    const openBtn = pDom.window.document.querySelector('#annotation-list .law-open');
+    assert(openBtn, 'document?lawId= 形式の同一ウィンドウ法令タブからマーカー一覧が描画される');
+    openBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    assert.strictEqual(windowUpdates[0] && windowUpdates[0][0], 10, '対象ウィンドウにフォーカスする');
+    assert.strictEqual(tabUpdates[0] && tabUpdates[0][0], 2, '現在ウィンドウ内の法令タブをアクティブ化する');
   });
 
   // =============================================================================

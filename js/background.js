@@ -23,7 +23,7 @@ chrome.runtime.onStartup.addListener(() => {
   chrome.storage.sync.get('egovSettings', (result) => {
     if (chrome.runtime.lastError) return;
     const settings = (result && result.egovSettings) || { global: true };
-    updateIcon(settings.global);
+    updateIcon(settings.global !== false);
   });
 });
 
@@ -44,7 +44,7 @@ chrome.runtime.onInstalled.addListener((details) => {
     if (chrome.runtime.lastError) return;
     const stored = result && result.egovSettings;
     const settings = stored || { global: true };
-    updateIcon(settings.global);
+    updateIcon(settings.global !== false);
     // 定義語の背景色（3.0.0 で足した設定）は、初めて入れた人はオフ、それより前の版から使っている人はオンにする。
     // 設定を一度も変えていない人は保存した設定が無いので、ここでオンを書いておく
     if (details && details.reason === 'update' && isUpdateFromBefore3(details.previousVersion)
@@ -59,7 +59,7 @@ chrome.runtime.onInstalled.addListener((details) => {
 chrome.storage.sync.get('egovSettings', (result) => {
   if (chrome.runtime.lastError) return;
   const settings = (result && result.egovSettings) || { global: true };
-  updateIcon(settings.global);
+  updateIcon(settings.global !== false);
 });
 
 // Listen for settings changes to update the icon dynamically
@@ -67,9 +67,7 @@ chrome.storage.sync.get('egovSettings', (result) => {
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'sync' && changes.egovSettings) {
     const newSettings = changes.egovSettings.newValue;
-    if (newSettings && typeof newSettings.global === 'boolean') {
-      updateIcon(newSettings.global);
-    }
+    updateIcon(!newSettings || newSettings.global !== false);
   }
 });
 
@@ -84,21 +82,29 @@ const FOCUS_SEARCH_KEY = 'egovPopupFocusSearch';
  */
 async function openLawSearch(sender) {
   const tab = sender.tab;
-  try {
-    if (chrome.storage.session) await chrome.storage.session.set({ [FOCUS_SEARCH_KEY]: Date.now() });
-  } catch (e) {}
+  // await を挟むと Firefox/Chrome のユーザージェスチャ期限が切れるため、session 書き込みは待たずに openPopup() を先に呼ぶ
+  const focusPromise = chrome.storage.session
+    ? Promise.resolve(chrome.storage.session.set({ [FOCUS_SEARCH_KEY]: Date.now() })).catch(() => {})
+    : Promise.resolve();
   try {
     if (!chrome.action.openPopup) throw new Error('action.openPopup is not available');
     await chrome.action.openPopup(tab && typeof tab.windowId === 'number' ? { windowId: tab.windowId } : undefined);
+    await focusPromise;
   } catch (e) {
     console.debug('egov-ext: ポップアップを開けなかったので、新しいタブで開きます:', e);
+    await focusPromise;
     try {
       if (chrome.storage.session) await chrome.storage.session.remove(FOCUS_SEARCH_KEY);
     } catch (err) {}
     const createProps = { url: chrome.runtime.getURL('popup.html?view=tab') };
+    if (tab && typeof tab.windowId === 'number') createProps.windowId = tab.windowId;
     if (tab && typeof tab.index === 'number') createProps.index = tab.index + 1;
     if (tab && typeof tab.id === 'number') createProps.openerTabId = tab.id;
-    chrome.tabs.create(createProps);
+    try {
+      await chrome.tabs.create(createProps);
+    } catch (tabErr) {
+      await chrome.tabs.create({ url: createProps.url }).catch(() => {});
+    }
   }
 }
 

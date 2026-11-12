@@ -74,10 +74,16 @@ window.egovExt = window.egovExt || {};
   let lastObservedLawId = '';
 
   /**
+   * 前回処理時の法令ページキー（履歴バージョン・時点指定・クエリ違いの同一法令遷移を検知）
+   * @type {string}
+   */
+  let lastObservedLawKey = '';
+
+  /**
    * 前回適用した本文テキスト加工設定のスナップショット。
    * 非テキスト系機能（マーカー・逆引き・被引用・お気に入り等）のトグル時に
    * 全文HTMLの巻き戻し（restoreAllOriginalHTML）と再変換を回避して即時反映させるために用いる。
-   * @type {{lawId: string, horizontal: boolean, dim: boolean, conjunction: boolean, definition: boolean}|null}
+   * @type {{lawId: string, lawKey: string, horizontal: boolean, dim: boolean, conjunction: boolean, definition: boolean}|null}
    */
   let lastAppliedTextSettings = null;
 
@@ -179,7 +185,9 @@ window.egovExt = window.egovExt || {};
 
       if (currentScrollTop > 10) {
         const container = ext.getLawContainer();
-        const selectors = [
+        const headerOffset = 100;
+        const coarseSelectors = '.Article, ._div_Article, article.article, .Preamble, ._div_Preamble, .AppdxTable, ._div_AppdxTable, .SupplProvisionLabel, ._div_SupplProvisionLabel, .ChapterTitle, ._div_ChapterTitle, .SectionTitle, ._div_SectionTitle';
+        const fineSelectors = [
           '.Article', '._div_Article',
           '.Paragraph', '._div_Paragraph',
           '.ParagraphSentence', '._div_ParagraphSentence',
@@ -193,25 +201,52 @@ window.egovExt = window.egovExt || {};
           '.AppdxTable', '._div_AppdxTable'
         ].join(', ');
 
-        let candidateBlocks = Array.from(container.querySelectorAll(selectors));
-        if (candidateBlocks.length === 0) {
-          candidateBlocks = Array.from(container.children);
-        }
-
-        let minDiff = Infinity;
-        const headerOffset = 100;
-
-        for (let i = 0; i < candidateBlocks.length; i++) {
-          const el = candidateBlocks[i];
-          const rect = el.getBoundingClientRect();
-          if (rect.bottom > headerOffset) {
-            const diff = Math.abs(rect.top - headerOffset);
-            if (diff < minDiff) {
-              minDiff = diff;
-              anchorEl = el;
-              originalTop = rect.top;
+        const evaluateCandidates = (list) => {
+          let minDiff = Infinity;
+          for (let i = 0; i < list.length; i++) {
+            const el = list[i];
+            const rect = el.getBoundingClientRect();
+            if (rect.bottom > headerOffset) {
+              const diff = Math.abs(rect.top - headerOffset);
+              if (diff < minDiff) {
+                minDiff = diff;
+                anchorEl = el;
+                originalTop = rect.top;
+              }
             }
           }
+        };
+
+        const coarseBlocks = container.querySelectorAll(coarseSelectors);
+        if (coarseBlocks.length > 64) {
+          // 巨大法令では粗粒度のセクションを二分探索し、getBoundingClientRect() による強制リフローを数万回から約30回へ削減する
+          let lo = 0;
+          let hi = coarseBlocks.length;
+          while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const rect = coarseBlocks[mid].getBoundingClientRect();
+            if (rect.bottom > headerOffset) {
+              hi = mid;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          const subCandidates = [];
+          const from = Math.max(0, lo - 1);
+          const to = Math.min(coarseBlocks.length - 1, lo + 1);
+          for (let k = from; k <= to; k++) {
+            const sec = coarseBlocks[k];
+            if (sec.matches && sec.matches(fineSelectors)) subCandidates.push(sec);
+            const inner = sec.querySelectorAll(fineSelectors);
+            for (let j = 0; j < inner.length; j++) subCandidates.push(inner[j]);
+          }
+          evaluateCandidates(subCandidates);
+        } else {
+          let candidateBlocks = Array.from(container.querySelectorAll(fineSelectors));
+          if (candidateBlocks.length === 0) {
+            candidateBlocks = Array.from(container.children);
+          }
+          evaluateCandidates(candidateBlocks);
         }
       }
 
@@ -340,12 +375,14 @@ window.egovExt = window.egovExt || {};
     const el = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     if (!el) return false;
 
-    const className = el.className || '';
-    if (typeof className === 'string' && (className.includes('egov-ext-') || className.includes('egov-definition-'))) {
+    const className = typeof el.getAttribute === 'function'
+      ? (el.getAttribute('class') || '')
+      : (typeof el.className === 'string' ? el.className : '');
+    if (className && (className.includes('egov-ext-') || className.includes('egov-definition-') || className.includes('egov-conjunction'))) {
       return true;
     }
 
-    if (el.closest && el.closest('.egov-ext-tip, .egov-ext-header-container, #egov-ext-jump-container, .egov-ext-citation-btn')) {
+    if (el.closest && ext.SELF_UI_SELECTOR && el.closest(ext.SELF_UI_SELECTOR)) {
       return true;
     }
 
@@ -572,7 +609,10 @@ window.egovExt = window.egovExt || {};
    * 非条文ページ（検索結果一覧やトップページ等）に遷移した際、
    * すべての自作UI・ポップアップ・加工スタイルを完全に停止・破棄するクリーンアップ関数
    */
+  let dynamicContentRunId = 0;
+
   function cleanupNonLawPage() {
+    dynamicContentRunId++;
     document.body.classList.remove('egov-fastrender-enabled');
     if (ext.removeJumpSearch) ext.removeJumpSearch();
     if (ext.removeFavoriteButton) ext.removeFavoriteButton();
@@ -600,6 +640,7 @@ window.egovExt = window.egovExt || {};
     }
     ext.restoreAllOriginalHTML();
     lastAppliedTextSettings = null;
+    lastObservedLawKey = '';
   }
 
   /**
@@ -609,6 +650,7 @@ window.egovExt = window.egovExt || {};
    */
   async function handleDynamicContent(resetMode = false) {
     if (!ext.settings.global) return;
+    const runId = ++dynamicContentRunId;
     lastExecutionTime = Date.now();
 
     const isLawPage = ext.checkIfLawPage();
@@ -619,15 +661,19 @@ window.egovExt = window.egovExt || {};
     }
 
     const currentLawId = ext.getLawIdFromUrl(currentUrl);
+    const currentLawKey = (isLawPage && ext.getLawPageKey) ? ext.getLawPageKey(currentUrl) : (currentLawId || '');
     const lawIdChanged = currentLawId !== lastObservedLawId;
-    // 同じタブで別の法令へ移ったとき（lastObservedLawId が空なのは初回で、init が扱う）
-    if (lawIdChanged && lastObservedLawId && window.location.hash && ext.landOnHash) {
+    const lawPageChanged = isLawPage && currentLawKey !== lastObservedLawKey;
+    const lawChanged = lawIdChanged || lawPageChanged;
+    // 同じタブで別の法令または別バージョンの法令ページへ移ったとき（初回は除く）
+    if (lawChanged && (lastObservedLawId || lastObservedLawKey) && window.location.hash && ext.landOnHash) {
       ext.landOnHash(window.location.hash);
     }
-    // 戻り先は法令の中の位置なので、別の法令へ移ったら捨てる
-    if (lawIdChanged && lastObservedLawId && ext.clearReturnStack) ext.clearReturnStack();
-    if (lawIdChanged) {
+    // 戻り先は法令の中の位置なので、別の法令または別バージョンへ移ったら捨てる
+    if (lawChanged && (lastObservedLawId || lastObservedLawKey) && ext.clearReturnStack) ext.clearReturnStack();
+    if (lawChanged) {
       lastObservedLawId = currentLawId;
+      if (isLawPage) lastObservedLawKey = currentLawKey;
       if (ext.cancelTask) ext.cancelTask('definitionExtract');
       ext.definitionExtractionCompleted = false;
       ext.definitionExtractionPromise = null;
@@ -635,15 +681,16 @@ window.egovExt = window.egovExt || {};
     }
 
     const isSettingsUpdate = resetMode === 'settings';
+    const horizontalChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.horizontal !== !!ext.settings.horizontal);
     const textSettingsChanged = !lastAppliedTextSettings ||
-      lastAppliedTextSettings.lawId !== currentLawId ||
-      lastAppliedTextSettings.horizontal !== !!ext.settings.horizontal ||
+      lastAppliedTextSettings.lawKey !== currentLawKey ||
+      horizontalChanged ||
       lastAppliedTextSettings.dim !== !!ext.settings.dim ||
       lastAppliedTextSettings.conjunction !== !!ext.settings.conjunction ||
       lastAppliedTextSettings.definition !== !!ext.settings.definition;
 
     const forceReset = resetMode === true || (isSettingsUpdate && textSettingsChanged);
-    const skipTextTransforms = isSettingsUpdate && !textSettingsChanged && !lawIdChanged;
+    const skipTextTransforms = isSettingsUpdate && !textSettingsChanged && !lawChanged;
 
     // テキスト加工の再走査が必要な場合のみ、進行中のDOM書き換えチャンク処理タスクをキャンセル
     if (!skipTextTransforms) {
@@ -691,8 +738,8 @@ window.egovExt = window.egovExt || {};
         console.error("egov-ext: Error removing horizontal conversion:", e);
       }
 
-      // 法令自体が変わった場合、または被引用機能がオフになった場合のみ被引用キャッシュを破棄する
-      if (lawIdChanged || !ext.settings.citation) {
+      // 法令自体（または別バージョン）が変わった、横書き設定が変わった、または被引用・ポップアップが共にオフになった場合のみキャッシュを破棄する
+      if (lawChanged || horizontalChanged || (!ext.settings.citation && !ext.settings.popup)) {
         try {
           if (ext.disableCitations) ext.disableCitations();
         } catch (e) {
@@ -749,18 +796,44 @@ window.egovExt = window.egovExt || {};
       // 定義語ホバー辞書＆ハイライト
       if (ext.settings.definition && isLawPage && ext.extractDefinitionsAsync && ext.enableDefinitionHighlighting) {
         try {
-          const shouldExtract = forceReset || lawIdChanged || !ext.definitionExtractionCompleted || ext.definitionMap.size === 0;
+          const checkZeroDef = Boolean(ext.definitionExtractionCompleted && ext.definitionMap && ext.definitionMap.size === 0 &&
+            ext.extractedLawId === currentLawId && ext.extractedLawKey === currentLawKey);
+          let zeroDefGrew = false;
+          if (checkZeroDef) {
+            const defContainer = ext.getLawContainer ? ext.getLawContainer() : document.body;
+            const curBlockCount = defContainer && defContainer.querySelectorAll
+              ? defContainer.querySelectorAll('._div_Article, .Article, ._div_Paragraph, .Paragraph').length
+              : 0;
+            zeroDefGrew = curBlockCount > (ext.extractedBlockCount || 0);
+          }
+          const shouldExtract = forceReset || lawChanged || !ext.definitionExtractionCompleted ||
+            ext.extractedLawId !== currentLawId || ext.extractedLawKey !== currentLawKey || zeroDefGrew;
           if (shouldExtract) {
+            if (forceReset || lawChanged) {
+              ext.definitionExtractionCompleted = false;
+            }
             // 非同期の定義語抽出（読み取り専用）を待つ間は Observer を再接続し、e-Gov 側の条文描画を取りこぼさない
             if (ext.globalDOMObserver) {
               ext.reconnectDOMObserver();
             }
             await ext.extractDefinitionsAsync();
+            const currentKeyNow = (ext.getLawPageKey ? ext.getLawPageKey(window.location.href) : ext.getLawIdFromUrl(window.location.href)) || '';
+            if (
+              runId !== dynamicContentRunId ||
+              !ext.settings.global ||
+              !ext.checkIfLawPage() ||
+              currentKeyNow !== currentLawKey
+            ) {
+              // 新しい実行(runId)がすでにobserverの所有権を持つため、古い実行からはdisconnect()しない
+              return;
+            }
             if (ext.globalDOMObserver) {
               ext.globalDOMObserver.disconnect();
             }
           }
-          ext.enableDefinitionHighlighting();
+          if (ext.settings.definition) {
+            ext.enableDefinitionHighlighting();
+          }
         } catch (e) {
           console.error("egov-ext: Error enabling definition highlighting:", e);
         }
@@ -768,6 +841,7 @@ window.egovExt = window.egovExt || {};
 
       lastAppliedTextSettings = {
         lawId: currentLawId,
+        lawKey: currentLawKey,
         horizontal: !!ext.settings.horizontal,
         dim: !!ext.settings.dim,
         conjunction: !!ext.settings.conjunction,
@@ -821,7 +895,11 @@ window.egovExt = window.egovExt || {};
         console.error("egov-ext: Error enabling citations:", e);
       }
     } else {
-      if (ext.disableCitations) ext.disableCitations();
+      if (ext.disableCitations) {
+        ext.disableCitations({
+          preservePreviewCache: isLawPage && !!ext.settings.popup && !lawChanged && !horizontalChanged
+        });
+      }
     }
 
     // 同じ法令の中の参照元（条・項・号の番号の横の「↩3」）。本文が描き直されたら付け直す
@@ -838,7 +916,7 @@ window.egovExt = window.egovExt || {};
     // マーカー・メモ（参照元の印の後に置く。本文の書き換えが終わったら描き直す）
     if (ext.settings.marker && isLawPage && ext.enableAnnotations) {
       try {
-        ext.enableAnnotations(forceReset || lawIdChanged);
+        ext.enableAnnotations(forceReset || lawChanged);
       } catch (e) {
         console.error("egov-ext: Error enabling annotations:", e);
       }
@@ -929,47 +1007,70 @@ window.egovExt = window.egovExt || {};
     }
   }
 
+  function applyIncomingSettings(nextRaw) {
+    const next = ext.mergeStoredSettings
+      ? ext.mergeStoredSettings(nextRaw)
+      : Object.assign({}, ext.settings, nextRaw || {});
+    const prev = ext.settings || {};
+    const changed = Object.keys(next).some(k => prev[k] !== next[k]);
+    if (!changed) return;
+    ext.settings = next;
+    applySettings();
+  }
+
   // メッセージ監視 (通信の受け口)
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.type === 'SETTINGS_CHANGED') {
-      ext.settings = request.settings;
-      applySettings();
+    if (request && request.type === 'SETTINGS_CHANGED' && request.settings) {
+      applyIncomingSettings(request.settings);
     }
   });
 
+  // 他タブ（クイックトグル等）やオプション画面からの設定変更にも同期して追従する
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'sync' || !changes || !changes.egovSettings) return;
+      applyIncomingSettings(changes.egovSettings.newValue);
+    });
+  }
+
   // SPA（Vue Router）のページ遷移（popstate, pushState, replaceState）を検知して即時追従
   if (typeof window !== 'undefined') {
+    const hasLawPageChanged = () => {
+      const nextKey = (ext.checkIfLawPage() && ext.getLawPageKey)
+        ? ext.getLawPageKey(window.location.href)
+        : (ext.getLawIdFromUrl(window.location.href) || '');
+      return nextKey !== lastObservedLawKey;
+    };
+
     window.addEventListener('popstate', () => {
       // 同じ法令の中で # だけが戻る・進む場合に全機能を巻き戻して掛け直すと、
-      // 本文の高さが一斉に変わって戻った先の位置がずれる。法令が変わったときだけやり直す
-      const lawChanged = ext.getLawIdFromUrl(window.location.href) !== lastObservedLawId;
-      handleDynamicContent(lawChanged);
+      // 本文の高さが一斉に変わって戻った先の位置がずれる。法令またはバージョンが変わったときだけやり直す
+      handleDynamicContent(hasLawPageChanged());
     });
     window.addEventListener('hashchange', () => {
       handleDynamicContent(false);
     });
 
     try {
-      if (typeof history !== 'undefined') {
-        const originalPushState = history.pushState;
-        if (originalPushState && !history._egovPatched) {
-          history.pushState = function(...args) {
+      const hist = window.history || (typeof history !== 'undefined' ? history : null);
+      if (hist) {
+        const originalPushState = hist.pushState;
+        if (originalPushState && !hist._egovPatched) {
+          hist.pushState = function(...args) {
             const result = originalPushState.apply(this, args);
-            const lawChanged = ext.getLawIdFromUrl(window.location.href) !== lastObservedLawId;
-            handleDynamicContent(lawChanged);
+            handleDynamicContent(hasLawPageChanged());
             return result;
           };
-          history._egovPatched = true;
+          hist._egovPatched = true;
         }
-        const originalReplaceState = history.replaceState;
-        if (originalReplaceState && !history._egovPatchedReplace) {
-          history.replaceState = function(...args) {
+        const originalReplaceState = hist.replaceState;
+        if (originalReplaceState && !hist._egovPatchedReplace) {
+          hist.replaceState = function(...args) {
             const result = originalReplaceState.apply(this, args);
-            const lawChanged = ext.getLawIdFromUrl(window.location.href) !== lastObservedLawId;
-            handleDynamicContent(lawChanged);
+            handleDynamicContent(hasLawPageChanged());
             return result;
           };
-          history._egovPatchedReplace = true;
+          hist._egovPatchedReplace = true;
         }
       }
     } catch (e) {}

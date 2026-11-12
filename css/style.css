@@ -959,15 +959,25 @@ body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-or-minor {
 }
 
 /* ----- 7. レンダリングの高速化 (Fast Rendering for Massive DOMs) ----- */
-body.egov-fastrender-enabled ._div_Article, 
+body.egov-fastrender-enabled ._div_Article,
 body.egov-fastrender-enabled .Article,
-body.egov-fastrender-enabled article.law, 
 body.egov-fastrender-enabled article.article,
+body.egov-fastrender-enabled ._div_SupplProvision,
+body.egov-fastrender-enabled .SupplProvision,
+body.egov-fastrender-enabled section.supplprovision,
 body.egov-fastrender-enabled .AppdxTable,
 body.egov-fastrender-enabled ._div_AppdxTable,
+body.egov-fastrender-enabled .TableStruct,
+body.egov-fastrender-enabled ._div_TableStruct,
+body.egov-fastrender-enabled .AppdxFig,
+body.egov-fastrender-enabled ._div_AppdxFig,
+body.egov-fastrender-enabled .AppdxNote,
+body.egov-fastrender-enabled ._div_AppdxNote,
 body.egov-fastrender-enabled .Preamble,
-body.egov-fastrender-enabled ._div_Preamble {
-  /* 画面外にある条文・別表ブロックのレイアウト計算と描画をスキップする */
+body.egov-fastrender-enabled ._div_Preamble,
+body.egov-fastrender-enabled .EnactStatement,
+body.egov-fastrender-enabled ._div_EnactStatement {
+  /* 画面外にある条文・附則・別表ブロックのレイアウト計算と描画をスキップする */
   content-visibility: auto !important;
   /* 描画前の仮の高さを指定し、一度描画された後は実際の高さを記憶(auto)させる */
   contain-intrinsic-size: auto 350px !important;

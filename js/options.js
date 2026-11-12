@@ -40,26 +40,40 @@ async function setupAnnotationPanel() {
     }
   }
 
+  let modeSwitchInFlight = false;
+  const setRadiosDisabled = (disabled) => {
+    radios.forEach(r => { r.disabled = disabled; });
+  };
+
   radios.forEach(radio => {
     radio.addEventListener('change', async () => {
-      if (!radio.checked) return;
+      if (!radio.checked || modeSwitchInFlight) return;
       const target = radio.value;
-      setStatus('切り替えています…');
-      const result = await ext.setAnnotationMode(target);
-      if (!result.ok) {
-        if (result.reason === 'full') {
-          setStatus(`同期の枠（約${Math.round(ext.ANNOTATION_SYNC_BUDGET / 1024)}KB・${ext.ANNOTATION_SYNC_MAX_ITEMS}件）に入りきらないので、切り替えませんでした（いまの分は ${(result.bytes / 1024).toFixed(1)}KB・${result.items}件）。使わないマーカー・メモを消してからお試しください。`, true);
-        } else if (result.reason === 'tooLong') {
-          setStatus(`メモが${ext.ANNOTATION_MEMO_MAX.sync}字を超えているものが ${result.tooLong} 件あるので、切り替えませんでした。短くしてからお試しください。`, true);
+      modeSwitchInFlight = true;
+      setRadiosDisabled(true);
+      try {
+        setStatus('切り替えています…');
+        const result = await ext.setAnnotationMode(target);
+        if (!result.ok) {
+          if (result.reason === 'full') {
+            setStatus(`同期の枠（約${Math.round(ext.ANNOTATION_SYNC_BUDGET / 1024)}KB・${ext.ANNOTATION_SYNC_MAX_ITEMS}件）に入りきらないので、切り替えませんでした（いまの分は ${(result.bytes / 1024).toFixed(1)}KB・${result.items}件）。使わないマーカー・メモを消してからお試しください。`, true);
+          } else if (result.reason === 'tooLong') {
+            setStatus(`メモが${ext.ANNOTATION_MEMO_MAX.sync}字を超えているものが ${result.tooLong} 件あるので、切り替えませんでした。短くしてからお試しください。`, true);
+          } else if (result.reason === 'quoteTooLong') {
+            setStatus(`選択範囲の上限（${ext.ANNOTATION_QUOTE_MAX}字）を超えるものが ${result.tooLong || ''} 件あるので、切り替えませんでした。`, true);
+          } else {
+            setStatus('切り替えられませんでした。もう一度お試しください。', true);
+          }
         } else {
-          setStatus('切り替えられませんでした。もう一度お試しください。', true);
+          setStatus(target === 'sync'
+            ? `保存先を「ブラウザの同期」にし、${result.items || 0} 件を移しました。`
+            : '保存先を「この端末の中だけ」にし、同期していた分をこの端末へ移しました。');
         }
-      } else {
-        setStatus(target === 'sync'
-          ? `保存先を「ブラウザの同期」にし、${result.items || 0} 件を移しました。`
-          : '保存先を「この端末の中だけ」にし、同期していた分をこの端末へ移しました。');
+        await refresh();
+      } finally {
+        modeSwitchInFlight = false;
+        setRadiosDisabled(false);
       }
-      await refresh();
     });
   });
 
@@ -107,7 +121,14 @@ async function setupAnnotationPanel() {
     } else if (result.reason === 'full') {
       setStatus('同期の枠に入りきらないので読み込みませんでした。保存先を「この端末の中だけ」にしてからお試しください。', true);
     } else if (result.reason === 'tooLong') {
-      setStatus(`同期のときのメモの上限（${ext.ANNOTATION_MEMO_MAX.sync}字）を超えるものが ${result.tooLong} 件あるので読み込みませんでした。保存先を「この端末の中だけ」にしてからお試しください。`, true);
+      const mode = result.mode || (ext.getAnnotationMode ? await ext.getAnnotationMode() : 'sync');
+      if (mode === 'local') {
+        setStatus(`メモの上限（${ext.ANNOTATION_MEMO_MAX.local}字）を超えるものが ${result.tooLong} 件あるので読み込みませんでした。`, true);
+      } else {
+        setStatus(`同期のときのメモの上限（${ext.ANNOTATION_MEMO_MAX.sync}字）を超えるものが ${result.tooLong} 件あるので読み込みませんでした。保存先を「この端末の中だけ」にしてからお試しください。`, true);
+      }
+    } else if (result.reason === 'quoteTooLong') {
+      setStatus(`選択範囲の上限（${ext.ANNOTATION_QUOTE_MAX}字）を超えるものが ${result.tooLong || ''} 件あるので読み込みませんでした。`, true);
     } else {
       setStatus('読み込めませんでした。もう一度お試しください。', true);
     }

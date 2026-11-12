@@ -54,20 +54,41 @@ window.egovExt = window.egovExt || {};
     });
   }
 
-  /**
-   * ボタンが押されたら、その機能を切り替えて保存し、全機能を掛け直す
-   * @param {MouseEvent} e
-   */
-  async function handleClick(e) {
-    e.preventDefault();
-    e.stopPropagation();
-    const key = e.currentTarget.dataset.key;
+  let toggleQueue = Promise.resolve();
+
+  async function applyToggle(key) {
     if (!key || !ext.settings) return;
-    ext.settings = Object.assign({}, ext.settings, { [key]: !ext.settings[key] });
+    let base = ext.settings;
+    try {
+      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.sync && chrome.storage.sync.get) {
+        const result = await chrome.storage.sync.get('egovSettings');
+        if (result && result.egovSettings) {
+          base = ext.mergeStoredSettings
+            ? ext.mergeStoredSettings(result.egovSettings)
+            : Object.assign({}, ext.settings, result.egovSettings);
+        }
+      }
+    } catch (err) {}
+    const nextValue = !base[key];
+    ext.settings = Object.assign({}, base, { [key]: nextValue });
     const group = document.getElementById(GROUP_ID);
     if (group) renderGroup(group);
     if (ext.saveSettings) await ext.saveSettings(ext.settings);
     if (ext.applySettings) ext.applySettings();
+  }
+
+  /**
+   * ボタンが押されたら、その機能を切り替えて保存し、全機能を掛け直す
+   * @param {MouseEvent} e
+   */
+  function handleClick(e) {
+    e.preventDefault();
+    e.stopPropagation();
+    const key = e.currentTarget.dataset.key;
+    if (!key || !ext.settings) return;
+    const next = toggleQueue.then(() => applyToggle(key), () => applyToggle(key));
+    toggleQueue = next.catch(() => {});
+    return next;
   }
 
   /**

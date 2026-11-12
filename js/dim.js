@@ -47,35 +47,45 @@ window.egovExt = window.egovExt || {};
         ext.saveOriginalHTML(block);
       }
       
-      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, null, false);
+      const DIM_SKIP_HINT_RE = /Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
       const nodes = [];
-      while(walker.nextNode()) {
-        const node = walker.currentNode;
-        // 既に過去の処理で色分け用（spanタグ）に囲まれているテキストならスキップ
-        if (node.parentNode && node.parentNode.classList && 
-           (node.parentNode.classList.contains('egov-ext-dimmed-text') || node.parentNode.classList.contains('egov-ext-bracket'))) {
-          continue;
+      const collectDimNodes = (el) => {
+        const children = el.childNodes;
+        for (let i = 0; i < children.length; i++) {
+          const ch = children[i];
+          if (ch.nodeType === 3) {
+            if (ch.nodeValue) nodes.push(ch);
+          } else if (ch.nodeType === 1) {
+            const cls = typeof ch.className === 'string' ? ch.className : '';
+            const id = ch.id || '';
+            if (cls.includes('egov-ext-dimmed-text') || cls.includes('egov-ext-bracket')) continue;
+            if ((DIM_SKIP_HINT_RE.test(cls) || id.startsWith('egov-ext-')) && ch.matches &&
+                (ch.matches(ext.EXCLUDED_SELECTORS) || ch.matches(ext.SELF_UI_SELECTOR))) {
+              continue;
+            }
+            const tag = ch.tagName;
+            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
+            collectDimNodes(ch);
+          }
         }
-        
-        // テキストノードの親要素が対象外クラス（ItemTitleなど）または自作UIに含まれている場合はスキップ
-        if (node.parentNode && node.parentNode.closest && 
-           (node.parentNode.closest(ext.EXCLUDED_SELECTORS) || node.parentNode.closest(ext.SELF_UI_SELECTOR))) {
-          continue;
-        }
-        nodes.push(node);
-      }
+      };
+      collectDimNodes(block);
 
       if (nodes.length === 0) return;
 
       // ブロック全体のテキストノードを連結し、各テキストノードの全体インデックス範囲をマッピング
-      let fullText = '';
-      const nodeRanges = [];
-      nodes.forEach(node => {
-        const start = fullText.length;
-        fullText += node.nodeValue;
-        const end = fullText.length;
-        nodeRanges.push({ node, start, end });
-      });
+      const textParts = new Array(nodes.length);
+      const nodeRanges = new Array(nodes.length);
+      let totalLen = 0;
+      for (let ni = 0; ni < nodes.length; ni++) {
+        const node = nodes[ni];
+        const val = node.nodeValue;
+        const start = totalLen;
+        totalLen += val.length;
+        textParts[ni] = val;
+        nodeRanges[ni] = { node, start, end: totalLen };
+      }
+      const fullText = textParts.join('');
 
       // 括弧ペアを解析し、法令番号の括弧（元号〜号、末尾に「。」がないもの）を特定
       const stack = [];
@@ -84,17 +94,15 @@ window.egovExt = window.egovExt || {};
       for (let i = 0; i < fullText.length; i++) {
         const char = fullText[i];
         if (char === '（' || char === '(') {
-          stack.push({ openIdx: i });
+          stack.push(i);
         } else if (char === '）' || char === ')') {
           if (stack.length > 0) {
-            const item = stack.pop();
-            const openIdx = item.openIdx;
+            const openIdx = stack.pop();
             const closeIdx = i;
-            const inner = fullText.slice(openIdx + 1, closeIdx);
-            const endsWithPeriod = /[。\.]$/.test(inner.trim());
+            const trimmedInner = fullText.slice(openIdx + 1, closeIdx).trim();
+            const endsWithPeriod = /[。\.]$/.test(trimmedInner);
             // 末尾に「。」がなく、かつ法令番号パターンに合致する括弧は法令番号として除外
-            const isLawNum = !endsWithPeriod && LAW_NUMBER_REGEX.test(inner.trim());
-            if (isLawNum) {
+            if (!endsWithPeriod && LAW_NUMBER_REGEX.test(trimmedInner)) {
               lawNumberRanges.push({ start: openIdx, end: closeIdx + 1 });
             }
           }
@@ -117,26 +125,33 @@ window.egovExt = window.egovExt || {};
       // カッコの入れ子の深さを記録する状態
       let parenDepth = 0;
       
-      nodeRanges.forEach(({ node, start }) => {
+      for (let ni = 0; ni < nodeRanges.length; ni++) {
+        const { node, start } = nodeRanges[ni];
         const text = node.nodeValue;
-        if (!text) return;
+        if (!text) continue;
 
         // フラグメント（仮想のDOMコンテナ）を作成
         const frag = document.createDocumentFragment();
-        let currentStr = '';
+        let segStart = 0;
+        let hasSplit = false;
         
-        // テキストをspanタグで包んでフラグメントに押し込む関数
-        const flush = (isDimmed) => {
-          if (!currentStr) return;
+        // text[segStart..endIdx) をspanまたはTextNodeとして出力する
+        const flushRange = (endIdx, isDimmed) => {
+          if (endIdx <= segStart) {
+            segStart = endIdx;
+            return;
+          }
+          const slice = text.slice(segStart, endIdx);
+          segStart = endIdx;
           if (isDimmed) {
+            hasSplit = true;
             const span = document.createElement('span');
             span.className = 'egov-ext-dimmed-text';
-            span.textContent = currentStr;
+            span.textContent = slice;
             frag.appendChild(span);
           } else {
-            frag.appendChild(document.createTextNode(currentStr));
+            frag.appendChild(document.createTextNode(slice));
           }
-          currentStr = '';
         };
         
         // 1文字ずつ順番に読み取りながら、カッコの始まりと終わりを見つける
@@ -146,42 +161,39 @@ window.egovExt = window.egovExt || {};
 
           // 法令番号の括弧内（カッコ文字および内容）は薄字化・虹色カッコの対象外とし、通常のテキストとして保持
           if (isLawNumberIndex(globalIdx)) {
-            currentStr += char;
             continue;
           }
           
           if (char === '（' || char === '(') {
-            flush(parenDepth > 0);
+            flushRange(i, parenDepth > 0);
+            segStart = i + 1;
             parenDepth++; // 入れ子レベルを +1 深くする
+            hasSplit = true;
             const span = document.createElement('span');
             span.className = `egov-ext-bracket egov-ext-bracket-level-${parenDepth}`;
             span.textContent = char;
             frag.appendChild(span);
           } else if (char === '）' || char === ')') {
             if (parenDepth > 0) {
-              flush(true);
+              flushRange(i, true);
+              segStart = i + 1;
+              hasSplit = true;
               const span = document.createElement('span');
               span.className = `egov-ext-bracket egov-ext-bracket-level-${parenDepth}`;
               span.textContent = char;
               frag.appendChild(span);
               parenDepth--; // 括弧が閉じたので、入れ子レベルを -1 浅くする
-            } else {
-              currentStr += char;
             }
-          } else {
-            currentStr += char;
           }
         }
         
-        flush(parenDepth > 0);
+        flushRange(text.length, parenDepth > 0);
         
         // テキストが分割されて加工された場合のみ、元のテキストを書き換える
-        if (frag.childNodes.length > 1 || (frag.childNodes.length === 1 && frag.firstChild.nodeType !== Node.TEXT_NODE)) {
-          if (node.parentNode) {
-            node.parentNode.replaceChild(frag, node);
-          }
+        if (hasSplit && node.parentNode) {
+          node.parentNode.replaceChild(frag, node);
         }
-      });
+      }
     };
 
     if (targetContainer) {

@@ -41,8 +41,9 @@ window.egovExt = window.egovExt || {};
   }
 
   function formatDate(ms) {
-    if (!ms) return '';
+    if (!Number.isFinite(ms)) return '';
     const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return '';
     return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
   }
 
@@ -260,6 +261,7 @@ window.egovExt = window.egovExt || {};
     }
 
     function render() {
+      editingId = null;
       state.normalizedQuery = ext.normalizeForSearch(state.query);
       listEl.textContent = '';
       let total = 0;
@@ -348,7 +350,7 @@ window.egovExt = window.egovExt || {};
       ext.onAnnotationsChanged(async () => {
         if (editingId) return;
         await load();
-        render();
+        if (!editingId) render();
       });
     }
 

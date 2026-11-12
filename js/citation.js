@@ -58,6 +58,19 @@ window.egovExt = window.egovExt || {};
   let currentLawId = null;
 
   /**
+   * 被引用機能の無効化・法令切替を識別する世代トークン
+   * （古い非同期フェッチ/プリフェッチがキャッシュや状態を汚染するのを防止）
+   * @type {number}
+   */
+  let citationGeneration = 0;
+
+  /**
+   * プレビューキャッシュの無効化世代（キャッシュクリア時にインクリメント）
+   * @type {number}
+   */
+  let previewCacheGeneration = 0;
+
+  /**
    * 現在の法令IDに対してすでに被引用API取得を実行済みの条文 ObjectId セット。
    * e-Gov が段階的に条文DOMを描画した場合でも、後から追加された条文のみ差分取得できるようにする。
    * @type {Set<string>}
@@ -96,10 +109,13 @@ window.egovExt = window.egovExt || {};
     setupCitationTooltip();
 
     if (currentLawId !== lawId) {
+      citationGeneration++;
       currentLawId = lawId;
       ext.citationMap.clear();
       fetchedObjectIds.clear();
     }
+
+    const gen = citationGeneration;
 
     try {
       // 1. DOMから全条文のObjectIdを収集し、未取得の条文IDのみを抽出する
@@ -116,6 +132,9 @@ window.egovExt = window.egovExt || {};
 
       // 2. 内部APIを叩いて未取得条文のデータを一括取得する
       const inyoDataList = await fetchInyoData(lawId, unfetchedIds);
+      if (gen !== citationGeneration || currentLawId !== lawId || !ext.settings.global || !ext.settings.citation) {
+        return;
+      }
       if (inyoDataList) {
         unfetchedIds.forEach(id => fetchedObjectIds.add(id));
         // 3. キャッシュに登録する
@@ -139,7 +158,10 @@ window.egovExt = window.egovExt || {};
   /**
    * 追加した被引用ボタンやポップアップを画面から消去し、機能を完全に停止する関数
    */
-  ext.disableCitations = function() {
+  ext.disableCitations = function(options = {}) {
+    citationGeneration++;
+    const preservePreviewCache = Boolean(options && options.preservePreviewCache);
+
     // ボタン削除に伴うMutationObserverの不要発火を防止
     const wasObserving = ext.globalDOMObserver !== null && ext.globalDOMObserver !== undefined;
     if (wasObserving) {
@@ -165,10 +187,13 @@ window.egovExt = window.egovExt || {};
     }
 
     ext.citationMap.clear();
-    ext.citationPreviewCache.clear();
-    ext.citationXmlCache.clear();
+    if (!preservePreviewCache) {
+      previewCacheGeneration++;
+      ext.citationPreviewCache.clear();
+      ext.citationXmlCache.clear();
+      inFlightFetches.clear();
+    }
     fetchedObjectIds.clear();
-    inFlightFetches.clear();
     activePreviewLink = null;
     currentLawId = null;
   };
@@ -417,8 +442,57 @@ window.egovExt = window.egovExt || {};
    * @param {string} enforcementDate
    * @returns {Promise<HTMLElement|null>}
    */
+  /**
+   * 被引用・参照条文プレビューのキャッシュキーを生成する。
+   * ハッシュ無しの法令全体リンク（objectId === 'Mp'）はリンク先の条番号（path）ごとに分離する。
+   * @param {string} lawId
+   * @param {string} objectId
+   * @param {string} [path]
+   * @param {string} [enforcementDate]
+   * @returns {string}
+   */
+  /**
+   * 条文見出しがターゲットの条文文字列と一致するか判定する。
+   * allowBoundaryPrefix=true の場合は、直後が「の」や数字（「第一条」が「第一条の二」等に誤爆するケース）
+   * でない先頭一致のみ許可する。
+   */
+  function matchesArticleTitleCandidate(titleText, cleanPath, altTitle, allowBoundaryPrefix) {
+    if (!titleText) return false;
+    if (titleText === cleanPath || (altTitle && titleText === altTitle)) {
+      return true;
+    }
+    if (!allowBoundaryPrefix) return false;
+    const isBoundaryAfter = (full, prefix) => {
+      if (!full || !prefix || !full.startsWith(prefix)) return false;
+      const tail = full.slice(prefix.length);
+      return !/^[の0-9０-９〇一二三四五六七八九十百千万]/.test(tail);
+    };
+    if (isBoundaryAfter(cleanPath, titleText) || isBoundaryAfter(titleText, cleanPath)) {
+      return true;
+    }
+    if (altTitle && (isBoundaryAfter(cleanPath, altTitle) || isBoundaryAfter(titleText, altTitle))) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildArticlePreviewCacheKey(lawId, objectId, path, enforcementDate, parentTitle) {
+    const objPart = objectId || 'Mp';
+    const datePart = enforcementDate ? enforcementDate.replace(/\//g, '-') : '';
+    const base = datePart ? `${lawId}:${objPart}@${datePart}` : `${lawId}:${objPart}`;
+    let key = (objPart === 'Mp' && path) ? `${base}:${path}` : base;
+    if (parentTitle) {
+      key += `|pt=${parentTitle}`;
+    }
+    if (ext.settings && ext.settings.horizontal === false) {
+      key += '|noh';
+    }
+    return key;
+  }
+  ext.buildArticlePreviewCacheKey = buildArticlePreviewCacheKey;
+
   async function getOrFetchArticlePreview(lawId, objectId, parentTitle, lawName, path, enforcementDate) {
-    const cacheKey = `${lawId}:${objectId}`;
+    const cacheKey = buildArticlePreviewCacheKey(lawId, objectId, path, enforcementDate, parentTitle);
 
     // 1. 完了済みキャッシュがある場合
     if (ext.citationPreviewCache.has(cacheKey)) {
@@ -431,10 +505,11 @@ window.egovExt = window.egovExt || {};
     }
 
     // 3. 新規通信を開始し、Promiseを登録
+    const fetchPreviewGen = previewCacheGeneration;
     const fetchPromise = (async () => {
       try {
         const dom = await fetchAndBuildArticlePreview(lawId, objectId, parentTitle, lawName, path, enforcementDate);
-        if (dom) {
+        if (dom && fetchPreviewGen === previewCacheGeneration) {
           ext.citationPreviewCache.set(cacheKey, dom);
         }
         return dom;
@@ -455,6 +530,7 @@ window.egovExt = window.egovExt || {};
    * @param {string} parentTitle
    */
   function prefetchCitationArticles(container, parentTitle) {
+    const gen = citationGeneration;
     const links = container.querySelectorAll('.egov-ext-citation-link');
     const limit = Math.min(5, links.length);
     for (let i = 0; i < limit; i++) {
@@ -464,11 +540,14 @@ window.egovExt = window.egovExt || {};
       const enforcementDate = link.dataset.enforcementDate || '';
       const lawName = link.dataset.lawName || '';
       const path = link.dataset.path || '';
-      const cacheKey = `${lawId}:${objectId}`;
+      const cacheKey = buildArticlePreviewCacheKey(lawId, objectId, path, enforcementDate, parentTitle);
 
       if (!lawId || !objectId || ext.citationPreviewCache.has(cacheKey) || inFlightFetches.has(cacheKey)) continue;
 
       setTimeout(async () => {
+        if (gen !== citationGeneration || (ext.settings && (!ext.settings.global || !ext.settings.citation))) {
+          return;
+        }
         try {
           await getOrFetchArticlePreview(lawId, objectId, parentTitle, lawName, path, enforcementDate);
         } catch (e) {
@@ -555,7 +634,7 @@ window.egovExt = window.egovExt || {};
     const lawName = link.dataset.lawName || '';
     const path = link.dataset.path || '';
     const parentTitle = link.dataset.parentTitle || '';
-    const cacheKey = `${lawId}:${objectId}`;
+    const cacheKey = buildArticlePreviewCacheKey(lawId, objectId, path, enforcementDate, parentTitle);
 
     ext.attachTooltip(ext.citationPreviewTooltip);
 
@@ -575,9 +654,11 @@ window.egovExt = window.egovExt || {};
       const previewDOM = await getOrFetchArticlePreview(lawId, objectId, parentTitle, lawName, path, enforcementDate);
       if (!previewDOM) throw new Error('条文データを取得できませんでした');
 
-      // まだこのリンクにユーザーが注目している場合（ホバー中またはツールチップ表示中）
-      const isTargetActive = (activePreviewLink === link) || 
-        (ext.citationPreviewTooltip.anchor === link && ext.citationPreviewTooltip.el.classList.contains('visible'));
+      // まだこのリンクがDOM上に存在し、ユーザーが注目している場合（ホバー中またはツールチップ表示中）
+      const isTargetActive = link.isConnected && (
+        (activePreviewLink === link) ||
+        (ext.citationPreviewTooltip.anchor === link && ext.citationPreviewTooltip.el.classList.contains('visible'))
+      );
 
       if (isTargetActive) {
         if (ext.citationPreviewTooltip.el.classList.contains('visible')) {
@@ -588,8 +669,10 @@ window.egovExt = window.egovExt || {};
         }
       }
     } catch (err) {
-      const isTargetActive = (activePreviewLink === link) || 
-        (ext.citationPreviewTooltip.anchor === link && ext.citationPreviewTooltip.el.classList.contains('visible'));
+      const isTargetActive = link.isConnected && (
+        (activePreviewLink === link) ||
+        (ext.citationPreviewTooltip.anchor === link && ext.citationPreviewTooltip.el.classList.contains('visible'))
+      );
 
       if (isTargetActive) {
         const errorFrag = createErrorView(lawName, path, err.message, link.href);
@@ -675,18 +758,24 @@ window.egovExt = window.egovExt || {};
     // 2. path（例: "第四条", "第２条第２項", "第一条の二" など）から ArticleTitle のテキスト照合
     const cleanPath = (path || '').trim();
     if (cleanPath) {
-      const pathAtMatch = cleanPath.match(/第([0-9０-９一二三四五六七八九十百千万]+)条((?:の[0-9０-９一二三四五六七八九十百千万]+)*)/);
+      const pathAtMatch = cleanPath.match(/第([0-9０-９一二三四五六七八九十百千万〇]+)[条條]((?:の[0-9０-９一二三四五六七八九十百千万〇]+)*)/);
       const kanjiTitle = pathAtMatch && ext.arabicToKanji
         ? '第' + ext.arabicToKanji(pathAtMatch[1]) + '条' + (pathAtMatch[2] ? pathAtMatch[2].replace(/[0-9０-９]+/g, d => ext.arabicToKanji(d)) : '')
         : null;
+      const extractedRawTitle = pathAtMatch ? pathAtMatch[0].replace(/條/, '条') : null;
 
       const articles = xmlDoc.querySelectorAll('Article');
-      for (let i = 0; i < articles.length; i++) {
-        const titleEl = articles[i].querySelector(':scope > ArticleTitle');
-        if (titleEl) {
-          const tText = titleEl.textContent.trim();
-          if (tText === cleanPath || (kanjiTitle && tText === kanjiTitle) || cleanPath.includes(tText) || tText.includes(cleanPath)) {
-            return articles[i];
+      for (const allowBoundaryPrefix of [false, true]) {
+        for (let i = 0; i < articles.length; i++) {
+          const titleEl = articles[i].querySelector(':scope > ArticleTitle');
+          if (titleEl) {
+            const tText = titleEl.textContent.trim();
+            if (
+              matchesArticleTitleCandidate(tText, cleanPath, kanjiTitle, allowBoundaryPrefix) ||
+              (extractedRawTitle && matchesArticleTitleCandidate(tText, extractedRawTitle, null, allowBoundaryPrefix))
+            ) {
+              return articles[i];
+            }
           }
         }
       }
@@ -1008,27 +1097,35 @@ window.egovExt = window.egovExt || {};
 
       // 5.2 cleanPath に含まれる「第X条...」を抽出して照合
       // 例: cleanPath が "第２条第２項" や "第二条第二項" の場合 -> "第二条" または "第2条"
-      const pathAtMatch = cleanPath.match(/第([0-9０-９一二三四五六七八九十百千万]+)条((?:の[0-9０-９一二三四五六七八九十百千万]+)*)/);
+      const pathAtMatch = cleanPath.match(/第([0-9０-９一二三四五六七八九十百千万〇]+)[条條]((?:の[0-9０-９一二三四五六七八九十百千万〇]+)*)/);
       if (pathAtMatch) {
         const kanjiPart = ext.arabicToKanji
           ? '第' + ext.arabicToKanji(pathAtMatch[1]) + '条' + (pathAtMatch[2] ? pathAtMatch[2].replace(/[0-9０-９]+/g, d => ext.arabicToKanji(d)) : '')
           : null;
+        const extractedRawTitle = pathAtMatch[0].replace(/條/, '条');
 
-        target = inyoArray.find(x => {
-          const title = x.Content?.ArticleTitle;
-          if (!title) return false;
-          if (kanjiPart && title === kanjiPart) return true;
-          return cleanPath.includes(title) || title.includes(pathAtMatch[0]);
-        });
-        if (target && target.Content) return target;
+        for (const allowBoundaryPrefix of [false, true]) {
+          target = inyoArray.find(x => {
+            const title = x.Content?.ArticleTitle;
+            if (!title) return false;
+            return (
+              matchesArticleTitleCandidate(title, extractedRawTitle, kanjiPart, allowBoundaryPrefix) ||
+              matchesArticleTitleCandidate(title, cleanPath, kanjiPart, allowBoundaryPrefix)
+            );
+          });
+          if (target && target.Content) return target;
+        }
       }
 
       // 5.3 path が ArticleTitle を含む場合（例: "第二十条第一項" と "第二十条"）
-      target = inyoArray.find(x => {
-        const type = x.type || x.Type;
-        return type === 'Article' && x.Content?.ArticleTitle && cleanPath.includes(x.Content.ArticleTitle);
-      });
-      if (target && target.Content) return target;
+      for (const allowBoundaryPrefix of [false, true]) {
+        target = inyoArray.find(x => {
+          const type = x.type || x.Type;
+          return type === 'Article' && x.Content?.ArticleTitle &&
+            matchesArticleTitleCandidate(x.Content.ArticleTitle, cleanPath, null, allowBoundaryPrefix);
+        });
+        if (target && target.Content) return target;
+      }
     }
 
     // 6. 単文法令（条文番号がなく本則・項が直接書かれている法令）のフォールバック
@@ -1114,6 +1211,9 @@ window.egovExt = window.egovExt || {};
   function convertDigitsToKanji(str) {
     return str.replace(/[0-9０-９]+/g, (m) => {
       const half = ext.toHalfWidthArabic ? ext.toHalfWidthArabic(m) : m;
+      if (ext.arabicToKanji) {
+        return ext.arabicToKanji(half);
+      }
       const num = parseInt(half, 10);
       if (isNaN(num)) return m;
       return arabicToKanjiNumber(num);

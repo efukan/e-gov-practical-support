@@ -22,7 +22,7 @@ window.egovExt = window.egovExt || {};
   const SKIP_TEXT_SELECTOR = '.egov-ext-backref-btn, .egov-ext-citation-btn, .egov-ext-note-flag, .egov-ext-tip, button';
 
   /** 漢数字の並び */
-  const KANJI_NUMERAL_RE = /[〇一二三四五六七八九十百千万]/;
+  const KANJI_NUMERAL_RE = /[〇一二三四五六七八九十百千万億兆]/;
 
   /** いま表示している法令のマーカー・メモ */
   let currentLawId = null;
@@ -34,6 +34,9 @@ window.egovExt = window.egovExt || {};
   let enabled = false;
   let listenersBound = false;
   let renderToken = 0;
+  let needsReload = false;
+  let reloadToken = 0;
+  let activeReloadPromise = null;
 
   // ---------------------------------------------------------------------------
   // 本文の文字と、比べるための形
@@ -44,25 +47,45 @@ window.egovExt = window.egovExt || {};
    * @param {Element} root
    * @returns {{segs: Array<{node: Text, start: number, end: number}>, raw: string}}
    */
+  function isSkipTextElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.tagName === 'BUTTON') return true;
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!cls.includes('egov-ext-')) return false;
+    return Boolean(el.matches && el.matches(SKIP_TEXT_SELECTOR));
+  }
+
   function collectSegments(root) {
     const segs = [];
-    let pos = 0;
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const parent = node.parentElement;
-        if (!parent || parent.closest(SKIP_TEXT_SELECTOR)) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
-    let node;
     const parts = [];
-    while ((node = walker.nextNode())) {
-      const len = node.nodeValue.length;
-      segs.push({ node, start: pos, end: pos + len });
-      parts.push(node.nodeValue);
-      pos += len;
+    let pos = 0;
+    const walk = (el) => {
+      const children = el.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        if (ch.nodeType === 3) {
+          const val = ch.nodeValue || '';
+          const len = val.length;
+          segs.push({ node: ch, start: pos, end: pos + len });
+          parts.push(val);
+          pos += len;
+        } else if (ch.nodeType === 1) {
+          if (isSkipTextElement(ch)) continue;
+          walk(ch);
+        }
+      }
+    };
+    if (root && !isSkipTextElement(root)) {
+      walk(root);
     }
     return { segs, raw: parts.join('') };
+  }
+
+  const KANJI_NUMERAL_CHARS = new Set('〇一二三四五六七八九十百千万億兆'.split(''));
+
+  function isWhitespaceCode(code) {
+    return code === 0x20 || code === 0x09 || code === 0x0A || code === 0x0D || code === 0x3000 ||
+      code === 0x0C || code === 0x0B || code === 0xA0 || code === 0xFEFF;
   }
 
   /**
@@ -71,6 +94,11 @@ window.egovExt = window.egovExt || {};
    * @param {string} raw
    * @returns {{norm: string, rawStart: number[], rawEnd: number[]}}
    */
+  const SINGLE_KANJI_DIGIT = {
+    '〇': '0', '一': '1', '二': '2', '三': '3', '四': '4',
+    '五': '5', '六': '6', '七': '7', '八': '8', '九': '9'
+  };
+
   function normalizeWithMap(raw) {
     const out = [];
     const rawStart = [];
@@ -78,18 +106,29 @@ window.egovExt = window.egovExt || {};
     let i = 0;
     while (i < raw.length) {
       const ch = raw[i];
-      if (/\s/.test(ch)) { i++; continue; }
-      if (KANJI_NUMERAL_RE.test(ch)) {
-        let j = i;
-        while (j < raw.length && KANJI_NUMERAL_RE.test(raw[j])) j++;
+      const code = ch.charCodeAt(0);
+      if (isWhitespaceCode(code) || /\s/.test(ch)) { i++; continue; }
+      if (KANJI_NUMERAL_CHARS.has(ch)) {
+        let j = i + 1;
+        while (j < raw.length && KANJI_NUMERAL_CHARS.has(raw[j])) j++;
+        if (j === i + 1 && SINGLE_KANJI_DIGIT[ch] !== undefined) {
+          out.push(SINGLE_KANJI_DIGIT[ch]);
+          rawStart.push(i);
+          rawEnd.push(j);
+          i = j;
+          continue;
+        }
         const run = raw.slice(i, j);
         const converted = ext.kanjiToArabic ? String(ext.kanjiToArabic(run)) : run;
         const text = /^\d+$/.test(converted) ? converted : run;
-        for (const c of text) { out.push(c); rawStart.push(i); rawEnd.push(j); }
+        for (let k = 0; k < text.length; k++) {
+          out.push(text[k]);
+          rawStart.push(i);
+          rawEnd.push(j);
+        }
         i = j;
         continue;
       }
-      const code = ch.charCodeAt(0);
       out.push(code >= 0xFF10 && code <= 0xFF19 ? String.fromCharCode(code - 0xFEE0) : ch);
       rawStart.push(i);
       rawEnd.push(i + 1);
@@ -152,22 +191,43 @@ window.egovExt = window.egovExt || {};
    * @param {Element} el
    * @returns {Range|null}
    */
-  ext.findAnnotationRange = function(ann, el) {
-    const { segs, raw } = collectSegments(el);
-    const map = normalizeWithMap(raw);
-    const q = normalize(ann.q);
+  function findAnnotationRangeWithCache(ann, el, elCache, normCache) {
+    let cached = elCache ? elCache.get(el) : null;
+    if (!cached) {
+      const { segs, raw } = collectSegments(el);
+      const map = normalizeWithMap(raw);
+      cached = { segs, map };
+      if (elCache) elCache.set(el, cached);
+    }
+    const { segs, map } = cached;
+    const getNorm = (s) => {
+      if (!s) return '';
+      if (!normCache) return normalize(s);
+      let n = normCache.get(s);
+      if (n === undefined) {
+        n = normalize(s);
+        normCache.set(s, n);
+      }
+      return n;
+    };
+    const q = getNorm(ann.q);
     if (!q) return null;
     const positions = [];
     let from = 0;
     let idx;
     while ((idx = map.norm.indexOf(q, from)) !== -1 && positions.length < 100) {
-      positions.push(idx);
+      const startsOnBoundary = idx === 0 || map.rawStart[idx] !== map.rawStart[idx - 1];
+      const endIdx = idx + q.length - 1;
+      const endsOnBoundary = (idx + q.length === map.norm.length) || map.rawEnd[endIdx] !== map.rawEnd[endIdx + 1];
+      if (startsOnBoundary && endsOnBoundary) {
+        positions.push(idx);
+      }
       from = idx + 1;
     }
     if (positions.length === 0) return null;
 
-    const b = normalize(ann.b);
-    const f = normalize(ann.f);
+    const b = getNorm(ann.b);
+    const f = getNorm(ann.f);
     let best = positions[0];
     let bestScore = -Infinity;
     positions.forEach(pos => {
@@ -184,6 +244,10 @@ window.egovExt = window.egovExt || {};
     range.setStart(start.node, start.offset);
     range.setEnd(end.node, end.offset);
     return range;
+  }
+
+  ext.findAnnotationRange = function(ann, el) {
+    return findAnnotationRangeWithCache(ann, el, null, null);
   };
 
   // ---------------------------------------------------------------------------
@@ -257,11 +321,14 @@ window.egovExt = window.egovExt || {};
     const supportsHighlight = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined';
     const groups = new Map();
     const flags = [];
+    const elCache = new Map();
+    const normCache = new Map();
+    const resolveTarget = ext.createTargetResolver ? ext.createTargetResolver() : ext.resolveTargetElement;
     annotations.forEach(ann => {
-      const el = document.getElementById(ann.p) || (ext.resolveTargetElement ? ext.resolveTargetElement(ann.p) : null);
+      const el = document.getElementById(ann.p) || (resolveTarget ? resolveTarget(ann.p) : null);
       if (!el) { orphans.set(ann.id, 'missing'); return; }
       if (ann.k === 'provision') { flags.push([el, ann]); return; }
-      const range = ext.findAnnotationRange(ann, el);
+      const range = findAnnotationRangeWithCache(ann, el, elCache, normCache);
       if (!range) { orphans.set(ann.id, 'changed'); return; }
       rangesById.set(ann.id, range);
       const name = highlightName(ann);
@@ -282,6 +349,39 @@ window.egovExt = window.egovExt || {};
       .some(n => n !== 'definitionExtract' && ext.activeTasks[n] && ext.activeTasks[n].done);
   }
 
+  function extractRangeText(range) {
+    if (!range || range.collapsed) return '';
+    const root = range.commonAncestorContainer;
+    if (!root) return '';
+    if (root.nodeType === Node.TEXT_NODE) {
+      const parent = root.parentElement;
+      if (!parent || parent.closest(SKIP_TEXT_SELECTOR)) return '';
+      return (root.nodeValue || '').slice(range.startOffset, range.endOffset);
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest(SKIP_TEXT_SELECTOR)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const parts = [];
+    let node;
+    try {
+      while ((node = walker.nextNode())) {
+        const val = node.nodeValue || '';
+        if (range.comparePoint(node, 0) > 0) break;
+        if (range.comparePoint(node, val.length) < 0) continue;
+        const start = node === range.startContainer ? range.startOffset : 0;
+        const end = node === range.endContainer ? range.endOffset : val.length;
+        if (end > start) parts.push(val.slice(start, end));
+      }
+    } catch (e) {
+      return '';
+    }
+    return parts.join('');
+  }
+
   /**
    * 付けた色の範囲が、まだ覚えた語句を指しているか。
    * 書き換えで本文の文字が差し替わると、範囲は縮んだり別の所へずれたりする
@@ -291,7 +391,8 @@ window.egovExt = window.egovExt || {};
    */
   function isRangeIntact(ann, range) {
     if (!range || range.collapsed) return false;
-    return normalizeWithMap(range.toString()).norm === normalizeWithMap(ann.q || '').norm;
+    if (!range.startContainer || !range.startContainer.isConnected || !range.endContainer || !range.endContainer.isConnected) return false;
+    return normalizeWithMap(extractRangeText(range)).norm === normalizeWithMap(ann.q || '').norm;
   }
 
   const REPAIR_INTERVAL_MS = 300;
@@ -521,8 +622,10 @@ window.egovExt = window.egovExt || {};
 
   /** 保存して、すぐ描き直す（保存を待つ間に消えないよう、手元の一覧にも先に入れる） */
   async function addAnnotation(ann) {
-    const result = await ext.saveAnnotation(currentLawId, ann);
-    if (result.ok) {
+    const lawId = currentLawId;
+    if (!lawId) return { ok: false, reason: 'error' };
+    const result = await ext.saveAnnotation(lawId, ann);
+    if (result.ok && lawId === currentLawId) {
       annotations = annotations.filter(a => a.id !== ann.id).concat([ann]);
       rememberCurrentLaw();
       render();
@@ -546,13 +649,23 @@ window.egovExt = window.egovExt || {};
 
   let card = null;
   let cardSaveTimer = null;
+  let cardToken = 0;
+  let dirtyWhileCardOpen = false;
+  let pendingFlushPromise = null;
 
   function closeCard() {
+    cardToken++;
     if (!card) return;
     const c = card;
     card = null;
-    if (c._flush) c._flush();
+    const flushPromise = c._flush ? c._flush() : pendingFlushPromise;
     c.remove();
+    if (dirtyWhileCardOpen && enabled) {
+      dirtyWhileCardOpen = false;
+      Promise.resolve(flushPromise).then(() => {
+        if (enabled && !card) reloadAnnotations();
+      });
+    }
   }
 
   /**
@@ -563,9 +676,26 @@ window.egovExt = window.egovExt || {};
    */
   async function openCard(ann, rect, opts) {
     closeCard();
+    const token = ++cardToken;
+    const lawId = currentLawId;
+    if (!lawId) return;
     const options = opts || {};
     let unsaved = !!options.unsaved;
+    if (pendingFlushPromise) {
+      try { await pendingFlushPromise; } catch (_) {}
+    }
+    if (token !== cardToken || !enabled || lawId !== currentLawId) return;
+    if (activeReloadPromise) {
+      try { await activeReloadPromise; } catch (_) {}
+    }
+    if (token !== cardToken || !enabled || lawId !== currentLawId) return;
+    if (!unsaved) {
+      const latest = annotations.find(a => a.id === ann.id);
+      if (!latest) return;
+      ann = latest;
+    }
     const mode = await ext.getAnnotationMode();
+    if (token !== cardToken || !enabled || lawId !== currentLawId) return;
     const max = ext.ANNOTATION_MEMO_MAX[mode];
 
     const el = document.createElement('div');
@@ -637,12 +767,22 @@ window.egovExt = window.egovExt || {};
     del.textContent = '削除';
     del.title = ann.k === 'provision' ? 'このメモを消す' : 'このマーカーとメモを消す';
     del.addEventListener('click', async () => {
-      if (!unsaved) await ext.removeAnnotation(currentLawId, ann.id);
-      annotations = annotations.filter(a => a.id !== ann.id);
+      clearTimeout(cardSaveTimer);
+      cardSaveTimer = null;
+      el._flush = null;
+      const wasUnsaved = unsaved;
       unsaved = true; // 閉じるときに保存し直さない
       card = null;
       el.remove();
-      render();
+      if (!wasUnsaved) await ext.removeAnnotation(lawId, ann.id);
+      if (lawId === currentLawId) {
+        annotations = annotations.filter(a => a.id !== ann.id);
+        render();
+        if (dirtyWhileCardOpen && !card && enabled) {
+          dirtyWhileCardOpen = false;
+          reloadAnnotations();
+        }
+      }
     });
     foot.appendChild(del);
     el.appendChild(foot);
@@ -650,17 +790,26 @@ window.egovExt = window.egovExt || {};
     const updateCount = () => { count.textContent = `${textarea.value.length}/${max}`; };
     updateCount();
 
-    async function persist() {
-      if (unsaved && ann.k === 'provision' && !ann.m) return;
-      const result = await ext.saveAnnotation(currentLawId, ann);
-      if (result.ok) {
-        unsaved = false;
-        msg.textContent = '保存しました';
-        annotations = annotations.filter(a => a.id !== ann.id).concat([ann]);
-        render();
-      } else {
-        msg.textContent = ext.describeAnnotationError(result);
-      }
+    function persist() {
+      const run = (async () => {
+        if (unsaved && ann.k === 'provision' && !ann.m) return;
+        const result = await ext.saveAnnotation(lawId, ann);
+        if (result.ok) {
+          unsaved = false;
+          if (el.isConnected) msg.textContent = '保存しました';
+          if (lawId === currentLawId) {
+            annotations = annotations.filter(a => a.id !== ann.id).concat([ann]);
+            render();
+          }
+        } else if (el.isConnected) {
+          msg.textContent = ext.describeAnnotationError(result);
+        }
+      })();
+      pendingFlushPromise = run;
+      run.finally(() => {
+        if (pendingFlushPromise === run) pendingFlushPromise = null;
+      });
+      return run;
     }
     textarea.addEventListener('input', () => {
       ann.m = textarea.value;
@@ -671,7 +820,12 @@ window.egovExt = window.egovExt || {};
       cardSaveTimer = setTimeout(persist, 800);
     });
     el._flush = () => {
-      if (cardSaveTimer) { clearTimeout(cardSaveTimer); cardSaveTimer = null; persist(); }
+      if (cardSaveTimer) {
+        clearTimeout(cardSaveTimer);
+        cardSaveTimer = null;
+        return persist();
+      }
+      return pendingFlushPromise;
     };
     el.addEventListener('keydown', e => {
       if (e.key === 'Escape') { e.preventDefault(); closeCard(); }
@@ -726,14 +880,25 @@ window.egovExt = window.egovExt || {};
     if (rangesById.size === 0) return;
     const point = caretPointFromEvent(e);
     if (!point) return;
+    let best = null;
     for (const [id, range] of rangesById) {
       try {
-        if (range.isPointInRange(point.node, point.offset)) {
-          const ann = annotations.find(a => a.id === id);
-          if (ann) openCard(ann, range.getBoundingClientRect(), { focusMemo: true });
-          return;
+        if (!range.isPointInRange(point.node, point.offset)) continue;
+        const ann = annotations.find(a => a.id === id);
+        if (!ann) continue;
+        const len = extractRangeText(range).length;
+        const created = ann.a || 0;
+        if (
+          !best ||
+          len < best.len ||
+          (len === best.len && created >= best.created)
+        ) {
+          best = { ann, range, len, created };
         }
       } catch (err) {}
+    }
+    if (best) {
+      openCard(best.ann, best.range.getBoundingClientRect(), { focusMemo: true });
     }
   }
 
@@ -754,7 +919,7 @@ window.egovExt = window.egovExt || {};
       const node = range.startContainer;
       target = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     } else {
-      target = document.getElementById(ann.p);
+      target = ext.resolveTargetElement ? ext.resolveTargetElement(ann.p) : document.getElementById(ann.p);
     }
     if (!target) return false;
     if (ext.fastSmoothScroll) ext.fastSmoothScroll(target);
@@ -779,14 +944,28 @@ window.egovExt = window.egovExt || {};
   // オン・オフ
   // ---------------------------------------------------------------------------
 
-  async function reloadAnnotations() {
-    if (!currentLawId) return;
+  function reloadAnnotations() {
+    if (!currentLawId) return Promise.resolve();
+    const token = ++reloadToken;
     const lawId = currentLawId;
-    const list = await ext.loadAnnotations(lawId);
-    if (lawId !== currentLawId) return;
-    annotations = list;
-    if (list.length > 0) rememberCurrentLaw();
-    renderAfterTextTasks();
+    const run = (async () => {
+      if (!ext.loadAnnotations) return;
+      const list = await ext.loadAnnotations(lawId);
+      if (token !== reloadToken || !enabled || lawId !== currentLawId) return;
+      if (card) {
+        dirtyWhileCardOpen = true;
+        return;
+      }
+      annotations = list;
+      if (list.length > 0) rememberCurrentLaw();
+      renderAfterTextTasks();
+    })();
+    activeReloadPromise = run;
+    const clearActiveReload = () => {
+      if (activeReloadPromise === run) activeReloadPromise = null;
+    };
+    run.then(clearActiveReload, clearActiveReload);
+    return run;
   }
 
   function bindListenersOnce() {
@@ -805,14 +984,27 @@ window.egovExt = window.egovExt || {};
       if (toolbar && !toolbar.hidden && !(e.target && e.target.closest && e.target.closest('.egov-ext-mk-card'))) hideToolbar();
     }, true);
     if (chrome.runtime && chrome.runtime.onMessage) chrome.runtime.onMessage.addListener(onRuntimeMessage);
-    if (ext.onAnnotationsChanged) ext.onAnnotationsChanged(() => { if (enabled && !card) reloadAnnotations(); });
+    if (ext.onAnnotationsChanged) {
+      ext.onAnnotationsChanged(() => {
+        if (!enabled) {
+          needsReload = true;
+          return;
+        }
+        if (card) {
+          dirtyWhileCardOpen = true;
+          return;
+        }
+        reloadAnnotations();
+      });
+    }
   }
 
   /**
    * マーカー・メモを描く。法令が変わったら読み直す。
    * 本文の書き換え（算用数字化など）が動いていれば、終わるのを待ってもう一度描く
+   * @param {boolean} [force=false]
    */
-  ext.enableAnnotations = function() {
+  ext.enableAnnotations = function(force = false) {
     if (!ext.settings || !ext.settings.global || !ext.settings.marker || !(ext.checkIfLawPage && ext.checkIfLawPage())) {
       ext.disableAnnotations();
       return;
@@ -821,8 +1013,21 @@ window.egovExt = window.egovExt || {};
     enabled = true;
     const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : null;
     if (lawId !== currentLawId) {
+      hideToolbar();
+      closeCard();
+      dirtyWhileCardOpen = false;
+      needsReload = false;
+      rangesById.clear();
+      orphans.clear();
+      clearHighlights();
+      withObserverPaused(removeFlags);
       currentLawId = lawId;
       annotations = [];
+      reloadAnnotations();
+      return;
+    }
+    if (force || needsReload) {
+      needsReload = false;
       reloadAnnotations();
       return;
     }
@@ -834,17 +1039,30 @@ window.egovExt = window.egovExt || {};
    * 色と付箋を消し、帯と札を閉じる（保存したものは消さない）
    */
   ext.disableAnnotations = function() {
+    if (enabled) needsReload = true;
     enabled = false;
     renderToken++;
     if (repairTimer !== null) { clearInterval(repairTimer); repairTimer = null; }
     hideToolbar();
+    dirtyWhileCardOpen = false;
     closeCard();
     rangesById.clear();
+    orphans.clear();
     clearHighlights();
     withObserverPaused(removeFlags);
   };
 
   // テスト用
-  ext._testAnnotations = { normalizeWithMap, collectSegments, render: () => render(), getOrphans: () => orphans, getRange: (id) => rangesById.get(id), setState: (lawId, list) => { currentLawId = lawId; annotations = list; enabled = true; } };
+  ext._testAnnotations = {
+    normalizeWithMap,
+    collectSegments,
+    isRangeIntact,
+    openCard,
+    closeCard,
+    render: () => render(),
+    getOrphans: () => orphans,
+    getRange: (id) => rangesById.get(id),
+    setState: (lawId, list) => { currentLawId = lawId; annotations = list; enabled = true; }
+  };
 
 })(window.egovExt);

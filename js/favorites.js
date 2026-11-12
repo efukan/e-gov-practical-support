@@ -125,34 +125,43 @@ window.egovExt = window.egovExt || {};
     return [];
   };
 
+  let favoriteWriteQueue = Promise.resolve();
+  function withFavoriteLock(fn) {
+    const next = favoriteWriteQueue.then(fn, fn);
+    favoriteWriteQueue = next.catch(() => {});
+    return next;
+  }
+
   /**
    * お気に入りに加える。登録済みなら法令名・法令番号だけ新しくし、並び順（登録日時）は変えない
    * @param {{lawId: string, title?: string, lawNum?: string}} law
    * @returns {Promise<FavoriteResult>}
    */
-  ext.addFavorite = async function(law) {
-    const key = keyOf(law.lawId);
-    try {
-      const result = await chrome.storage.sync.get(key);
-      const current = result && result[key];
-      if (!current) {
-        const list = await ext.loadFavorites();
-        if (list.length >= ext.FAVORITES_MAX) return { ok: false, reason: 'full' };
-      }
-      await chrome.storage.sync.set({
-        [key]: {
-          t: law.title || (current && current.t) || String(law.lawId).toUpperCase(),
-          n: law.lawNum || (current && current.n) || '',
-          a: current && current.a ? current.a : Date.now()
+  ext.addFavorite = function(law) {
+    return withFavoriteLock(async () => {
+      const key = keyOf(law.lawId);
+      try {
+        const result = await chrome.storage.sync.get(key);
+        const current = result && result[key];
+        if (!current) {
+          const list = await ext.loadFavorites();
+          if (list.length >= ext.FAVORITES_MAX) return { ok: false, reason: 'full' };
         }
-      });
-      return { ok: true };
-    } catch (e) {
-      const quota = /quota/i.test(String(e && e.message));
-      // 容量の不足は画面で知らせるので、拡張機能の管理画面の「エラー」には積まない
-      (quota ? console.debug : console.error)('egov-ext: お気に入りの保存に失敗しました:', e);
-      return { ok: false, reason: quota ? 'quota' : 'error' };
-    }
+        await chrome.storage.sync.set({
+          [key]: {
+            t: law.title || (current && current.t) || String(law.lawId).toUpperCase(),
+            n: law.lawNum || (current && current.n) || '',
+            a: current && current.a ? current.a : Date.now()
+          }
+        });
+        return { ok: true };
+      } catch (e) {
+        const quota = /quota/i.test(String(e && e.message));
+        // 容量の不足は画面で知らせるので、拡張機能の管理画面の「エラー」には積まない
+        (quota ? console.debug : console.error)('egov-ext: お気に入りの保存に失敗しました:', e);
+        return { ok: false, reason: quota ? 'quota' : 'error' };
+      }
+    });
   };
 
   /**
@@ -160,14 +169,16 @@ window.egovExt = window.egovExt || {};
    * @param {string} lawId
    * @returns {Promise<FavoriteResult>}
    */
-  ext.removeFavorite = async function(lawId) {
-    try {
-      await chrome.storage.sync.remove(keyOf(lawId));
-      return { ok: true };
-    } catch (e) {
-      console.error('egov-ext: お気に入りの削除に失敗しました:', e);
-      return { ok: false, reason: 'error' };
-    }
+  ext.removeFavorite = function(lawId) {
+    return withFavoriteLock(async () => {
+      try {
+        await chrome.storage.sync.remove(keyOf(lawId));
+        return { ok: true };
+      } catch (e) {
+        console.error('egov-ext: お気に入りの削除に失敗しました:', e);
+        return { ok: false, reason: 'error' };
+      }
+    });
   };
 
   /**

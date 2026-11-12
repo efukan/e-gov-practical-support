@@ -214,9 +214,17 @@ window.egovExt = window.egovExt || {};
       clone = targetEl.cloneNode(true);
     }
 
-    // クローンした要素から「引用」ボタンを確実に除去（ポップアップ内での不要表示・誤操作を防止）
+    // クローンした要素から「引用」ボタン等を確実に除去し、元本文とのID/name重複を防ぐ
     const citationBtns = clone.querySelectorAll('.egov-ext-citation-btn, [class*="citation-btn"], .egov-ext-backref-btn, .egov-ext-note-flag');
     citationBtns.forEach(btn => btn.remove());
+    if (clone.removeAttribute) {
+      clone.removeAttribute('id');
+      clone.removeAttribute('name');
+    }
+    clone.querySelectorAll('[id], [name]').forEach(el => {
+      el.removeAttribute('id');
+      el.removeAttribute('name');
+    });
 
     const container = document.createElement('div');
     container.className = 'egov-ext-preview-container';
@@ -382,28 +390,31 @@ window.egovExt = window.egovExt || {};
       const previewDOM = await ext.getOrFetchArticlePreview(lawId, objectId, '', lawName, path, '');
       if (!previewDOM) throw new Error('条文データを取得できませんでした');
 
-      // 横書き設定が有効ならプレビュー内も横書き変換を適用
+      // 横書き設定が有効ならプレビュー内も横書き変換を適用（元キャッシュを汚染しないようクローンは下の処理で維持）
+      let displayDOM = previewDOM;
       if (ext.settings.horizontal && ext.applyHorizontalConversion) {
-        ext.applyHorizontalConversion(previewDOM);
+        displayDOM = previewDOM.cloneNode(true);
+        ext.applyHorizontalConversion(displayDOM);
       }
 
       // まだこのリンクにユーザーが注目している場合（ホバー中・待機中・またはツールチップ表示中）
       const tip = ext.referenceTooltip;
-      const isTargetActive = (activeExternalLink === link) ||
-        (tip && (tip.anchor === link || tip.pendingAnchor === link));
+      const isTargetActive = link.isConnected && ((activeExternalLink === link) ||
+        (tip && (tip.anchor === link || tip.pendingAnchor === link)));
 
       if (isTargetActive && tip) {
+        const renderedDOM = displayDOM === previewDOM ? previewDOM.cloneNode(true) : displayDOM;
         if (tip.el.classList.contains('visible')) {
-          tip.update(previewDOM.cloneNode(true));
+          tip.update(renderedDOM);
         } else {
           // まだディレイ待機中（未表示）だった場合は即座にプレビューを表示（読み込み中フリーズを完全根絶）
-          tip.show(link, previewDOM.cloneNode(true), true);
+          tip.show(link, renderedDOM, true);
         }
       }
     } catch (err) {
       const tip = ext.referenceTooltip;
-      const isTargetActive = (activeExternalLink === link) ||
-        (tip && (tip.anchor === link || tip.pendingAnchor === link));
+      const isTargetActive = link.isConnected && ((activeExternalLink === link) ||
+        (tip && (tip.anchor === link || tip.pendingAnchor === link)));
 
       if (isTargetActive && tip) {
         const errorFrag = ext.createErrorView
@@ -481,7 +492,9 @@ window.egovExt = window.egovExt || {};
 
         const objectId = targetId || 'Mp';
         const { lawName, path } = parseLawLinkText(a, targetLawId, objectId);
-        const cacheKey = `${targetLawId}:${objectId}`;
+        const cacheKey = ext.buildArticlePreviewCacheKey
+          ? ext.buildArticlePreviewCacheKey(targetLawId, objectId, path, '')
+          : (objectId === 'Mp' && path ? `${targetLawId}:${objectId}:${path}` : `${targetLawId}:${objectId}`);
 
         // すでにキャッシュが存在する場合は即座に表示
         if (ext.citationPreviewCache && ext.citationPreviewCache.has(cacheKey)) {

@@ -48,7 +48,86 @@ window.egovExt = window.egovExt || {};
    * 拡張機能自身が挿入した自作UI要素を指すセレクタ
    * @type {string}
    */
-  ext.SELF_UI_SELECTOR = '.egov-ext-tip, .egov-ext-header-container, #egov-ext-jump-container, #egov-ext-fav-btn, #egov-ext-quick-toggles, #egov-ext-himotoki-btn, #egov-ext-search-btn, #egov-ext-settings-btn, .egov-ext-citation-btn, .egov-ext-backref-btn, .egov-ext-note-flag, .egov-ext-mk-toolbar, .egov-ext-mk-card';
+  ext.SELF_UI_SELECTOR = '.egov-ext-tip, .egov-ext-header-container, #egov-ext-jump-container, #egov-ext-fav-btn, #egov-ext-quick-toggles, #egov-ext-himotoki-btn, #egov-ext-search-btn, #egov-ext-settings-btn, .egov-ext-citation-btn, .egov-ext-backref-btn, .egov-ext-note-flag, .egov-ext-mk-toolbar, .egov-ext-mk-card, .egov-ext-return, #egov-ext-return';
+
+  /**
+   * プレビュー見出し要素（ArticleTitle / ParagraphNum / ItemTitle）内のテキストノードへ変換を適用し、
+   * 子要素（ruby や span 等）を破壊せずに末尾の全角スペースを1つに揃える。
+   * @param {HTMLElement} el
+   * @param {Function|null} converter
+   */
+  function formatInlineHeading(el, converter) {
+    if (!el) return;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
+    const textNodes = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const parentTag = node.parentNode && node.parentNode.tagName ? node.parentNode.tagName.toUpperCase() : '';
+      if (parentTag === 'RT' || parentTag === 'RP') continue;
+      if (converter && node.nodeValue) {
+        const converted = converter(node.nodeValue);
+        if (converted !== node.nodeValue) {
+          node.nodeValue = converted;
+        }
+      }
+      textNodes.push(node);
+    }
+    if (!textNodes.some(n => n.nodeValue.trim().length > 0)) return;
+    for (let i = textNodes.length - 1; i >= 0; i--) {
+      const node = textNodes[i];
+      const trimmed = node.nodeValue.replace(/[　 ]+$/, '');
+      if (trimmed !== node.nodeValue) {
+        node.nodeValue = trimmed;
+      }
+      if (trimmed.length > 0) break;
+    }
+    if (el.lastChild && el.lastChild.nodeType === Node.TEXT_NODE) {
+      el.lastChild.nodeValue += '　';
+    } else {
+      el.appendChild(document.createTextNode('　'));
+    }
+  }
+
+  /**
+   * アラビア数字（半角・全角）を漢数字に変換する。非数字文字（すでに漢数字の部分等）はそのまま残す。
+   * @param {string|number} input
+   * @returns {string}
+   */
+  ext.arabicToKanji = function(input) {
+    if (input === null || input === undefined) return '';
+    const str = ext.toHalfWidthArabic ? ext.toHalfWidthArabic(String(input)) : String(input);
+    return str.replace(/[0-9]+/g, (numStr) => {
+      if (numStr.length > 16) return numStr;
+      let n = parseInt(numStr, 10);
+      if (isNaN(n) || !Number.isSafeInteger(n)) return numStr;
+      if (n === 0) return '〇';
+      const digits = ['', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+      const smallUnits = ['', '十', '百', '千'];
+      const largeUnits = ['', '万', '億', '兆'];
+      let result = '';
+      let largeIdx = 0;
+      while (n > 0 && largeIdx < largeUnits.length) {
+        const chunk = n % 10000;
+        if (chunk > 0) {
+          let chunkStr = '';
+          let c = chunk;
+          for (let u = 0; u < 4 && c > 0; u++) {
+            const d = c % 10;
+            if (d > 0) {
+              const dStr = (d === 1 && u > 0 && !(u === 3 && largeIdx > 0)) ? '' : digits[d];
+              chunkStr = dStr + smallUnits[u] + chunkStr;
+            }
+            c = Math.floor(c / 10);
+          }
+          result = chunkStr + largeUnits[largeIdx] + result;
+        }
+        n = Math.floor(n / 10000);
+        largeIdx++;
+      }
+      return n > 0 ? numStr : result;
+    });
+  };
+  ext.toKanjiNumber = ext.arabicToKanji;
 
   /**
    * 非同期実行タスクの追跡管理オブジェクト（多重起動防止およびキャンセル排他制御用）
@@ -235,10 +314,22 @@ window.egovExt = window.egovExt || {};
    * @param {string} urlString - 解析対象のURL
    * @returns {string|null} 抽出された法令ID（大文字）、見つからない場合は null
    */
+  function parseUrlSafely(urlString) {
+    if (!urlString) return null;
+    try {
+      return new URL(urlString);
+    } catch (_) {
+      const base = (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : 'https://laws.e-gov.go.jp';
+      return new URL(urlString, base);
+    }
+  }
+
   ext.getLawIdFromUrl = function(urlString) {
     if (!urlString) return null;
     try {
-      const url = new URL(urlString, window.location.origin);
+      const url = parseUrlSafely(urlString);
 
       // 1. /law/[法令ID] パスから抽出
       const pathMatch = url.pathname.match(/\/law\/([0-9A-Z]+)/i);
@@ -255,8 +346,32 @@ window.egovExt = window.egovExt || {};
       // 相対パスなど URL として解釈できない場合のフォールバック
       const pathMatch = urlString.match(/\/law\/([0-9A-Z]+)/i);
       if (pathMatch) return pathMatch[1].toUpperCase();
+      const queryMatch = urlString.match(/[?&]lawid=([0-9A-Z_]+)/i);
+      if (queryMatch) return queryMatch[1].toUpperCase();
     }
     return null;
+  };
+
+  /**
+   * 現在の法令ページを一意に識別するキーを取得する（法令ID・履歴バージョン・クエリパラメータを含む）
+   * （SPA遷移で法令IDが同じまま改正バージョン違いのページに切り替わったケースを検知するため、ハッシュは除外）
+   * @param {string} [urlString]
+   * @returns {string}
+   */
+  ext.getLawPageKey = function (urlString) {
+    const target = urlString || (typeof window !== 'undefined' && window.location ? window.location.href : '');
+    const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(target) : null;
+    if (!lawId) return '';
+    try {
+      const parsed = parseUrlSafely(target);
+      const pathname = parsed.pathname.replace(/\/+$/, '');
+      if (pathname.startsWith('/law/') || pathname === '/document') {
+        return pathname + parsed.search;
+      }
+    } catch (_) {
+      // URL解析失敗時は lawId にフォールバック
+    }
+    return lawId;
   };
 
   /**
@@ -320,6 +435,8 @@ window.egovExt = window.egovExt || {};
     leafBlocksCacheResult = null;
   };
 
+  const SKIP_CLASS_HINT_RE = /sidebar|\btoc\b|Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
+
   ext.collectLeafBlocks = function(container, selfCandidate = null) {
     if (!container) return [];
 
@@ -337,30 +454,69 @@ window.egovExt = window.egovExt || {};
       }
     }
 
-    const candidates = [];
-    if (selfCandidate && selfCandidate.matches && selfCandidate.matches(ext.BLOCK_SELECTOR)) {
-      candidates.push(selfCandidate);
-    }
     const found = ext.deepQuerySelectorAll(container, ext.BLOCK_SELECTOR);
-    for (let i = 0; i < found.length; i++) {
-      candidates.push(found[i]);
-    }
-
     const titlebar = document.getElementById('titlebar');
+    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+    const skipMemo = new WeakMap();
     const results = [];
 
-    for (let i = 0; i < candidates.length; i++) {
-      const el = candidates[i];
+    const isNodeSkipped = (el) => {
+      if (titlebar && el === titlebar) return true;
+      const id = el.id || '';
+      if (id === 'sidebar' || id.startsWith('egov-ext-')) {
+        return Boolean(el.matches && el.matches(SKIP_SELECTOR));
+      }
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (!cls || !SKIP_CLASS_HINT_RE.test(cls)) return false;
+      return Boolean(el.matches && el.matches(SKIP_SELECTOR));
+    };
 
-      // 末端判定。querySelector は最初の1件で打ち切られるため
-      // querySelectorAll(...).length === 0 より大幅に速い。
-      if (el.querySelector(ext.BLOCK_SELECTOR)) continue;
+    const isSubtreeSkipped = (el) => {
+      const chain = [];
+      let cur = el;
+      let skipped = false;
+      while (cur && cur.nodeType === 1) {
+        if (skipMemo.has(cur)) {
+          skipped = skipMemo.get(cur);
+          break;
+        }
+        chain.push(cur);
+        if (isNodeSkipped(cur)) {
+          skipped = true;
+          break;
+        }
+        if (cur === document.body) break;
+        const nextParent = cur.parentElement || (hasShadows && cur.getRootNode ? cur.getRootNode().host : null);
+        cur = nextParent;
+      }
+      for (let k = 0; k < chain.length; k++) {
+        skipMemo.set(chain[k], skipped);
+      }
+      return skipped;
+    };
 
-      if (titlebar && (titlebar === el || titlebar.contains(el))) continue;
-      // サイドバーと除外セレクタは1回の祖先走査でまとめて判定する
-      if (ext.deepClosest(el, SKIP_SELECTOR)) continue;
+    if (selfCandidate && selfCandidate.matches && selfCandidate.matches(ext.BLOCK_SELECTOR)) {
+      if (!selfCandidate.querySelector(ext.BLOCK_SELECTOR) && !isSubtreeSkipped(selfCandidate)) {
+        results.push(selfCandidate);
+      }
+    }
 
-      results.push(el);
+    if (!hasShadows) {
+      // 文書順（深さ優先前順）の前提のもとでは、連続する next 要素が内側にあれば el は親ブロック（非末端）
+      for (let i = 0; i < found.length; i++) {
+        const el = found[i];
+        const next = found[i + 1];
+        if (next && el.firstElementChild && el.contains(next)) continue;
+        if (isSubtreeSkipped(el)) continue;
+        results.push(el);
+      }
+    } else {
+      for (let i = 0; i < found.length; i++) {
+        const el = found[i];
+        if (el.firstElementChild && el.querySelector(ext.BLOCK_SELECTOR)) continue;
+        if (isSubtreeSkipped(el)) continue;
+        results.push(el);
+      }
     }
 
     if (!selfCandidate) {
@@ -425,16 +581,33 @@ window.egovExt = window.egovExt || {};
       }
 
       try {
-        // 初回は呼び出し元の同期処理をブロックしすぎないよう1チャンクのみ実行し、
-        // 2回目以降の非同期ターンでは時間予算（CHUNK_TIME_BUDGET_MS）内で複数チャンクを連続処理する
+        // 1フレーム内の実行時間予算（CHUNK_TIME_BUDGET_MS）以内でチャンク処理を進め、
+        // 大量ノード時でも 50ms 超の Long Task で入力や描画を止めない。
         const deadline = getNow() + CHUNK_TIME_BUDGET_MS;
+        const enforceBudgetInFirstChunk = items.length > chunkSize;
         do {
           const end = Math.min(index + chunkSize, items.length);
-          for (let i = index; i < end; i++) {
+          let i = index;
+          for (; i < end; i++) {
             processFunc(items[i]);
+            if (state.cancelled) {
+              i++;
+              break;
+            }
+            if ((!isFirst || enforceBudgetInFirstChunk) && (i - index + 1) % 16 === 0 && getNow() >= deadline) {
+              i++;
+              break;
+            }
           }
-          index = end;
+          index = i;
         } while (!isFirst && index < items.length && !state.cancelled && getNow() < deadline);
+      } catch (err) {
+        if (ext.activeTasks[taskName] === state) {
+          ext.activeTasks[taskName] = null;
+        }
+        state.cancelled = true;
+        state.resolveDone();
+        throw err;
       } finally {
         // チャンク処理終了後に監視を再開
         if (wasObserving && ext.reconnectDOMObserver) {
@@ -444,11 +617,15 @@ window.egovExt = window.egovExt || {};
 
       if (index < items.length) {
         const scheduleNext = () => runNextChunk(false);
-        if (window.requestIdleCallback) {
-          // timeout を指定し、ページ描画中やスクロール中でも最大50ms以内に必ず進行させる
+        if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
+          try {
+            window.scheduler.yield().then(scheduleNext, () => setTimeout(scheduleNext, 0));
+          } catch (e) {
+            setTimeout(scheduleNext, 0);
+          }
+        } else if (window.requestIdleCallback) {
+          // scheduler.yield 非対応環境では最大50ms以内に進行させる
           window.requestIdleCallback(scheduleNext, { timeout: 50 });
-        } else if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
-          window.scheduler.yield().then(scheduleNext);
         } else {
           setTimeout(scheduleNext, 0);
         }
@@ -487,10 +664,15 @@ window.egovExt = window.egovExt || {};
       const pending = taskNames.map(n => ext.activeTasks[n]).filter(st => st && st.done);
       const rest = deadline - Date.now();
       if (!pending.length || rest <= 0) return;
-      await Promise.race([
-        Promise.all(pending.map(st => st.done)),
-        new Promise(resolve => setTimeout(resolve, rest))
-      ]);
+      let timer = null;
+      try {
+        await Promise.race([
+          Promise.all(pending.map(st => st.done)),
+          new Promise(resolve => { timer = setTimeout(resolve, rest); })
+        ]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
     }
   };
 
@@ -717,29 +899,40 @@ window.egovExt = window.egovExt || {};
     let total = 0;
     let currentSection = 0; // 万、億などの単位で区切られた現在の区間
     let currentNum = 0;
+    let hasDigit = false;
+    let hasSection = false;
 
     for (let i = 0; i < kanjiStr.length; i++) {
       const char = kanjiStr[i];
       if (kanjiMap[char] !== undefined) {
-        currentNum = kanjiMap[char];
+        currentNum = currentNum * 10 + kanjiMap[char];
+        hasDigit = true;
       } else if (units[char] !== undefined) {
         const unitVal = units[char];
-        if (currentNum === 0) currentNum = 1; // "十"は"一十"の意味
+        if (!hasDigit) {
+          currentNum = 1; // "十"は"一十"の意味 ("〇十"は0のまま)
+        }
         currentSection += currentNum * unitVal;
         currentNum = 0;
+        hasDigit = false;
+        hasSection = true;
       } else if (largeUnits[char] !== undefined) {
         const largeUnitVal = largeUnits[char];
-        if (currentNum > 0) {
+        if (hasDigit) {
           currentSection += currentNum;
         }
-        if (currentSection === 0) currentSection = 1;
+        if (!hasSection && !hasDigit) {
+          currentSection = 1;
+        }
         total += currentSection * largeUnitVal;
         currentSection = 0;
         currentNum = 0;
+        hasDigit = false;
+        hasSection = false;
       }
     }
 
-    if (currentNum > 0) {
+    if (hasDigit) {
       currentSection += currentNum;
     }
     total += currentSection;
@@ -982,26 +1175,31 @@ window.egovExt = window.egovExt || {};
     return id.replace(/-/g, '_').replace(/_(?:Pa|Ch|Se|Ss|Di)_[0-9]+(?:_[0-9]+)*(?=_[A-Za-z]|$)/g, '');
   }
 
-  /**
-   * 章・節を省いた短い ID などを高速に解決するためのプレフィックス別キャッシュ。
-   * backref.js などで数千本のリンクを連続解決する際の O(N^2) DOM 走査を O(1) に短縮する。
-   * @type {Map<string, {byNorm: Map<string, HTMLElement>, candidates: HTMLElement[]}>}
-   */
-  const targetLookupCache = new Map();
-  let targetLookupClearScheduled = false;
-
-  function getPrefixLookup(prefix, escapeAttr) {
-    let entry = targetLookupCache.get(prefix);
-    if (entry) {
-      // 先頭と末尾が DOM に接続されていればキャッシュ有効とみなす
-      const len = entry.candidates.length;
-      if (len === 0 || (entry.candidates[0].isConnected && entry.candidates[len - 1].isConnected)) {
-        return entry;
+  function buildPrefixLookup(prefix, escapeAttr, state) {
+    const useDeep = Boolean(ext.hasShadowRoots && ext.hasShadowRoots() && ext.deepQuerySelectorAll);
+    let candidates;
+    if (useDeep) {
+      const selector = `[id^="${escapeAttr(prefix)}-"], [id^="${escapeAttr(prefix)}_"]`;
+      candidates = ext.deepQuerySelectorAll(document.body, selector);
+    } else {
+      // [id] 全件一覧を状態内に1回だけ保持し、[id^="..."], [id^="..."] の複合走査を繰り返さない（大規模附則に効く）
+      if (!state.allIdElements || state.allIdDoc !== document) {
+        state.allIdElements = document.querySelectorAll('[id]');
+        state.allIdDoc = document;
+        scheduleStateReset(state);
+      }
+      const pDash = prefix + '-';
+      const pUnder = prefix + '_';
+      candidates = [];
+      const all = state.allIdElements;
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        const id = el.id;
+        if (id && (id.startsWith(pDash) || id.startsWith(pUnder))) {
+          candidates.push(el);
+        }
       }
     }
-
-    const candidates = (ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, `[id^="${escapeAttr(prefix)}-"], [id^="${escapeAttr(prefix)}_"]`)
-                                                 : Array.from(document.querySelectorAll(`[id^="${escapeAttr(prefix)}-"], [id^="${escapeAttr(prefix)}_"]`)));
     const byNorm = new Map();
     for (let i = 0; i < candidates.length; i++) {
       const el = candidates[i];
@@ -1010,45 +1208,221 @@ window.egovExt = window.egovExt || {};
         byNorm.set(norm, el);
       }
     }
-    entry = { byNorm, candidates };
-    targetLookupCache.set(prefix, entry);
+    return { byNorm, candidates };
+  }
 
-    if (!targetLookupClearScheduled) {
-      targetLookupClearScheduled = true;
-      const clear = () => {
-        targetLookupClearScheduled = false;
-        targetLookupCache.clear();
-      };
-      if (typeof queueMicrotask === 'function') {
-        queueMicrotask(clear);
-      } else {
-        Promise.resolve().then(clear);
+  function getPrefixLookupFromStore(prefix, escapeAttr, state, onPopulate) {
+    const store = state.prefixCache;
+    let entry = store.get(prefix);
+    if (entry) {
+      // 先頭と末尾が DOM に接続されていればキャッシュ有効とみなす
+      const len = entry.candidates.length;
+      if (len === 0 || (entry.candidates[0].isConnected && entry.candidates[len - 1].isConnected)) {
+        return entry;
       }
     }
+    entry = buildPrefixLookup(prefix, escapeAttr, state);
+    store.set(prefix, entry);
+    if (onPopulate) onPopulate();
     return entry;
   }
 
-  /**
-   * リンクの参照先 ID から、実際の対象要素を解決する共通関数。
-   * 章・節を省いた短い形（Mp-At_2-Pr_1-It_14）、ハイフン／アンダースコアの表記揺れ
-   * （Mp-At_ ⇄ Mp_At_）、改正附則の前方一致・後方一致に対応。
-   *
-   * @param {string} targetId - 要素IDまたはハッシュ
-   * @returns {HTMLElement|null}
-   */
-  ext.resolveTargetElement = function(targetId) {
+  let resolveObserver = null;
+  let resolveObservedRoot = null;
+  let resolveHadMutation = false;
+
+  function ensureResolveObserver() {
+    if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
+    const root = document.documentElement || document.body;
+    if (!root) return;
+    if (resolveObserver && resolveObservedRoot === root) return;
+    if (resolveObserver) {
+      try { resolveObserver.disconnect(); } catch (e) {}
+    }
+    resolveObservedRoot = root;
+    resolveHadMutation = false;
+    try {
+      resolveObserver = new MutationObserver(() => {
+        resolveHadMutation = true;
+      });
+      resolveObserver.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['id', 'name']
+      });
+    } catch (e) {
+      resolveObserver = null;
+    }
+  }
+
+  function consumeResolveMutations() {
+    let changed = resolveHadMutation;
+    resolveHadMutation = false;
+    if (resolveObserver && typeof resolveObserver.takeRecords === 'function') {
+      try {
+        const recs = resolveObserver.takeRecords();
+        if (recs && recs.length > 0) changed = true;
+      } catch (e) {}
+    }
+    return changed;
+  }
+
+  function getTailMatch(lookup, tail) {
+    if (!lookup._byTail) {
+      // 1回目の探索は O(1) 配列走査だけで済ませ、2回目以降に限り全サフィックス辞書を構築する
+      if (!lookup._tailMissOnce) {
+        lookup._tailMissOnce = true;
+        const candidates = lookup.candidates;
+        const tailLen = tail.length;
+        for (let i = 0; i < candidates.length; i++) {
+          const el = candidates[i];
+          const id = el.id;
+          if (id.length > tailLen && id.endsWith(tail)) {
+            const sep = id[id.length - tailLen - 1];
+            if (sep === '-' || sep === '_') {
+              return el.isConnected ? el : null;
+            }
+          }
+        }
+        return null;
+      }
+      const byTail = new Map();
+      const candidates = lookup.candidates;
+      for (let i = 0; i < candidates.length; i++) {
+        const el = candidates[i];
+        const id = el.id;
+        for (let j = 0; j < id.length - 1; j++) {
+          const ch = id[j];
+          if (ch === '-' || ch === '_') {
+            const sub = id.slice(j + 1);
+            if (!byTail.has(sub)) {
+              byTail.set(sub, el);
+            }
+          }
+        }
+      }
+      lookup._byTail = byTail;
+    }
+    const hit = lookup._byTail.get(tail);
+    return (hit && hit.isConnected) ? hit : null;
+  }
+
+  function makeResolverState(autoExpire) {
+    return {
+      autoExpire,
+      prefixCache: new Map(),
+      allIdElements: null,
+      allIdDoc: null,
+      nameCache: null,
+      shadowCache: null,
+      rebuiltPrefixes: new Set(),
+      results: autoExpire ? null : new Map(),
+      resetQueued: false
+    };
+  }
+
+  const turnResolverState = makeResolverState(true);
+
+  function scheduleStateReset(state) {
+    if (!state.autoExpire || state.resetQueued) return;
+    state.resetQueued = true;
+    const clear = () => {
+      state.resetQueued = false;
+      state.prefixCache.clear();
+      state.allIdElements = null;
+      state.allIdDoc = null;
+      state.nameCache = null;
+      state.shadowCache = null;
+      state.rebuiltPrefixes.clear();
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(clear);
+    } else {
+      Promise.resolve().then(clear);
+    }
+  }
+
+  function getNameMapForState(state) {
+    if (state.nameCache && state.nameCache.doc === document) {
+      return state.nameCache.map;
+    }
+    const map = new Map();
+    const named = document.querySelectorAll('[name]');
+    for (let i = 0; i < named.length; i++) {
+      const el = named[i];
+      const name = el.getAttribute('name');
+      if (name && !map.has(name)) {
+        map.set(name, el);
+      }
+    }
+    state.nameCache = { doc: document, map };
+    scheduleStateReset(state);
+    return map;
+  }
+
+  function getShadowFallbackForState(id, state) {
+    if (!ext.hasShadowRoots || !ext.hasShadowRoots() || !ext.deepQuerySelectorAll) {
+      return null;
+    }
+    if (!state.shadowCache || state.shadowCache.doc !== document) {
+      const map = new Map();
+      const all = ext.deepQuerySelectorAll(document.body, '[id], [name]');
+      for (let i = 0; i < all.length; i++) {
+        const el = all[i];
+        if (el.id && !map.has(el.id)) map.set(el.id, el);
+        const name = el.getAttribute && el.getAttribute('name');
+        if (name && !map.has(name)) map.set(name, el);
+      }
+      state.shadowCache = { doc: document, map };
+      scheduleStateReset(state);
+    }
+    const hit = state.shadowCache.map.get(id);
+    return (hit && hit.isConnected) ? hit : null;
+  }
+
+  const ESCAPE_ATTR_RE = /["\\]/g;
+  const escapeAttrFn = (s) => s.replace(ESCAPE_ATTR_RE, '\\$&');
+
+  function resolveTargetWithState(targetId, state) {
     if (!targetId || typeof document === 'undefined') return null;
     targetId = String(targetId).replace(/^#/, '');
     try { targetId = decodeURIComponent(targetId); } catch (e) {}
     if (!targetId) return null;
 
-    const escapeAttr = (s) => s.replace(/["\\]/g, '\\$&');
-    const findById = (id) => document.getElementById(id) ||
-                             document.querySelector(`[name="${escapeAttr(id)}"]`) ||
-                             (ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, `[id="${escapeAttr(id)}"], [name="${escapeAttr(id)}"]`)[0] : null);
+    if (state.autoExpire) {
+      ensureResolveObserver();
+      if (consumeResolveMutations()) {
+        state.prefixCache.clear();
+        state.allIdElements = null;
+        state.allIdDoc = null;
+        state.nameCache = null;
+        state.shadowCache = null;
+        state.rebuiltPrefixes.clear();
+      }
+    } else if (state.results.has(targetId)) {
+      const cached = state.results.get(targetId);
+      if (cached === null || cached.isConnected) return cached;
+      state.results.delete(targetId);
+    }
 
-    const direct = findById(targetId);
-    if (direct) return direct;
+    const remember = (res) => {
+      if (state.results && (res === null || res.isConnected)) {
+        state.results.set(targetId, res);
+      }
+      return res;
+    };
+
+    const findById = (id) => {
+      const byId = document.getElementById(id);
+      if (byId) return byId;
+      const byName = getNameMapForState(state).get(id);
+      if (byName && byName.isConnected) return byName;
+      return getShadowFallbackForState(id, state);
+    };
+
+    let direct = findById(targetId);
+    if (direct) return remember(direct);
 
     // 1. ハイフンとアンダースコアの表記揺れを相互変換して再検索
     let altId = null;
@@ -1059,13 +1433,26 @@ window.egovExt = window.egovExt || {};
     }
     if (altId) {
       const alt = findById(altId);
-      if (alt) return alt;
+      if (alt) return remember(alt);
     }
 
     const match = targetId.match(/^(Mp|Sp|[0-9A-Za-z]+-Sp)[-_](.+)$/);
-    if (!match) return null;
+    if (!match) {
+      // 同一ターン内で name 要素が後から追加された場合の1回限りの安全再走査
+      if (state.autoExpire && state.nameCache && !state.nameCache.rebuiltOnce) {
+        state.nameCache = null;
+        const freshMap = getNameMapForState(state);
+        state.nameCache.rebuiltOnce = true;
+        direct = freshMap.get(targetId) || (altId ? freshMap.get(altId) : null);
+        if (direct && direct.isConnected) return remember(direct);
+      }
+      return remember(null);
+    }
+
     const prefix = match[1];
-    let lookup = getPrefixLookup(prefix, escapeAttr);
+    const wasCached = state.prefixCache.has(prefix);
+    const onPop = () => scheduleStateReset(state);
+    let lookup = getPrefixLookupFromStore(prefix, escapeAttrFn, state, onPop);
 
     // 2. 章・節を省いた短い形。段を取り除いた id が完全に一致するものだけを採る
     //    （後方一致だけで探すと「At_2」が別の段の「At_2」に当たりうる）
@@ -1073,25 +1460,60 @@ window.egovExt = window.egovExt || {};
     // 段だけを指す id（Mp-Ch_3）は段を取ると何も残らず、どの要素とも一致してしまう
     if (wanted.length > prefix.length) {
       let hit = lookup.byNorm.get(wanted);
-      if (hit && hit.isConnected) return hit;
-      // 同一ターン内に後からDOMへ追加された要素がある場合に備え、1度だけ再走査を試みる
-      targetLookupCache.delete(prefix);
-      lookup = getPrefixLookup(prefix, escapeAttr);
-      hit = lookup.byNorm.get(wanted);
-      if (hit && hit.isConnected) return hit;
+      if (hit && hit.isConnected) return remember(hit);
+      if (state.autoExpire && wasCached && !state.rebuiltPrefixes.has(prefix)) {
+        state.rebuiltPrefixes.add(prefix);
+        scheduleStateReset(state);
+        state.allIdElements = null;
+        state.prefixCache.delete(prefix);
+        lookup = getPrefixLookupFromStore(prefix, escapeAttrFn, state, onPop);
+        hit = lookup.byNorm.get(wanted);
+        if (hit && hit.isConnected) return remember(hit);
+      }
     }
 
     // 3. 改正附則などの後方一致（区切りの直後から一致するものに限る）
     const tail = match[2];
-    const candidates = lookup.candidates;
-    for (let i = 0; i < candidates.length; i++) {
-      const id = candidates[i].id;
-      if (id.length > tail.length && id.endsWith(tail) && /[-_]/.test(id[id.length - tail.length - 1])) {
-        return candidates[i];
+    const tailHit = getTailMatch(lookup, tail);
+    if (tailHit) return remember(tailHit);
+
+    if (state.autoExpire && wasCached && !state.rebuiltPrefixes.has(prefix)) {
+      state.rebuiltPrefixes.add(prefix);
+      scheduleStateReset(state);
+      state.allIdElements = null;
+      state.prefixCache.delete(prefix);
+      lookup = getPrefixLookupFromStore(prefix, escapeAttrFn, state, onPop);
+      if (wanted.length > prefix.length) {
+        const hit2 = lookup.byNorm.get(wanted);
+        if (hit2 && hit2.isConnected) return remember(hit2);
       }
+      const tailHit2 = getTailMatch(lookup, tail);
+      if (tailHit2) return remember(tailHit2);
     }
 
-    return null;
+    return remember(null);
+  }
+
+  /**
+   * 複数チャンクをまたぐ一括処理（backref 等）向けの長期バッチ解決関数を生成する。
+   * microtask ごとにプレフィックス辞書を破棄しないため、チャンク分割時も高速に解決できる。
+   * @returns {function(string): (HTMLElement|null)}
+   */
+  ext.createTargetResolver = function() {
+    const batchState = makeResolverState(false);
+    return (targetId) => resolveTargetWithState(targetId, batchState);
+  };
+
+  /**
+   * リンクの参照先 ID から、実際の対象要素を解決する共通関数。
+   * 章・節を省いた短い形（Mp-At_2-Pr_1-It_14）、ハイフン／アンダースコアの表記揺れ
+   * （Mp-At_ ⇄ Mp_At_）、改正附則の前方一致・後方一致に対応。
+   *
+   * @param {string} targetId - 要素IDまたはハッシュ
+   * @returns {HTMLElement|null}
+   */
+  ext.resolveTargetElement = function(targetId) {
+    return resolveTargetWithState(targetId, turnResolverState);
   };
 
   /**
@@ -1367,16 +1789,15 @@ window.egovExt = window.egovExt || {};
         }
       });
       // 末尾を整理し、厳密に1つの全角スペースで終わるように正規化
-      let tText = t.textContent.replace(/[　 ]+$/, '');
-      if (isHorizontalOn && ext.convertLawTextToHorizontal) {
-        tText = ext.convertLawTextToHorizontal(tText);
-      }
-      t.textContent = tText + '　';
+      formatInlineHeading(t, isHorizontalOn ? ext.convertLawTextToHorizontal : null);
 
       // 条タイトルの直後にある第1項（Paragraph）をインライン化して横並びにする
       let nextPara = t.nextElementSibling;
       while (nextPara && !nextPara.matches('._div_Paragraph, .Paragraph, .paragraph')) {
-        if (nextPara.matches('._div_ArticleTitle, .ArticleTitle')) break;
+        if (nextPara.matches('._div_ArticleTitle, .ArticleTitle')) {
+          nextPara = null;
+          break;
+        }
         nextPara = nextPara.nextElementSibling;
       }
       if (!nextPara) {
@@ -1414,15 +1835,12 @@ window.egovExt = window.egovExt || {};
     const paraNums = container.querySelectorAll('._div_ParagraphNum, .ParagraphNum, .paragraphtitle');
     paraNums.forEach(pn => {
       pn.classList.add('egov-ext-inline');
-      if (isHorizontalOn) {
-        if (/第[一二三四五六七八九十百千0-9０-９]+条/.test(pn.textContent) && ext.convertLawTextToHorizontal) {
-          pn.textContent = ext.convertLawTextToHorizontal(pn.textContent);
-        } else if (ext.convertParagraphNumToHorizontal) {
-          pn.textContent = ext.convertParagraphNumToHorizontal(pn.textContent);
-        }
-      }
-      let pnText = pn.textContent.replace(/[　 ]+$/, '');
-      pn.textContent = pnText + '　';
+      const pnConverter = isHorizontalOn
+        ? ((/第[〇一二三四五六七八九十百千0-9０-９]+[条條]/.test(pn.textContent) && ext.convertLawTextToHorizontal)
+          ? ext.convertLawTextToHorizontal
+          : (ext.convertParagraphNumToHorizontal || null))
+        : null;
+      formatInlineHeading(pn, pnConverter);
 
       // 直後の後続要素（sentence等）の先頭にある余計な全角・半角スペースを除去して二重空白を防止
       const nextElem = pn.nextElementSibling;
@@ -1448,12 +1866,7 @@ window.egovExt = window.egovExt || {};
     const itemTitles = container.querySelectorAll('._div_ItemTitle, .ItemTitle, .itemtitle, .egov-ext-preview-item-title, [class*="ItemTitle"]');
     itemTitles.forEach(it => {
       it.classList.add('egov-ext-inline');
-      if (isHorizontalOn && ext.convertItemTitleToHorizontal) {
-        it.textContent = ext.convertItemTitleToHorizontal(it.textContent);
-      }
-      // 末尾の全角・半角スペースを整理し、厳密に1つの全角スペースで終わるように正規化
-      let itText = it.textContent.replace(/[　 ]+$/, '');
-      it.textContent = itText + '　';
+      formatInlineHeading(it, isHorizontalOn ? ext.convertItemTitleToHorizontal : null);
 
       // 直後の後続要素（ItemSentence等）の先頭にある余計な全角・半角スペースを除去して二重空白を防止
       const nextElem = it.nextElementSibling;
@@ -1585,18 +1998,54 @@ window.egovExt = window.egovExt || {};
       btn.setAttribute('aria-label', title);
     }
 
-    let iconSvg = '';
-    if (icon === 'open') {
-      // 外部リンクアイコン（別タブで開く ↗）
-      iconSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>';
-    } else if (icon === 'jump') {
-      // 下向きジャンプ矢印アイコン（この条文へジャンプ ↓）
-      iconSvg = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><polyline points="19 12 12 19 5 12"></polyline></svg>';
+    const svgNS = 'http://www.w3.org/2000/svg';
+    if (icon === 'open' || icon === 'jump') {
+      const svg = document.createElementNS(svgNS, 'svg');
+      svg.setAttribute('width', '11');
+      svg.setAttribute('height', '11');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      svg.setAttribute('stroke', 'currentColor');
+      svg.setAttribute('stroke-width', '2.2');
+      svg.setAttribute('stroke-linecap', 'round');
+      svg.setAttribute('stroke-linejoin', 'round');
+      if (icon === 'open') {
+        // 外部リンクアイコン（別タブで開く ↗）
+        const path = document.createElementNS(svgNS, 'path');
+        path.setAttribute('d', 'M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6');
+        const poly = document.createElementNS(svgNS, 'polyline');
+        poly.setAttribute('points', '15 3 21 3 21 9');
+        const line = document.createElementNS(svgNS, 'line');
+        line.setAttribute('x1', '10');
+        line.setAttribute('y1', '14');
+        line.setAttribute('x2', '21');
+        line.setAttribute('y2', '3');
+        svg.appendChild(path);
+        svg.appendChild(poly);
+        svg.appendChild(line);
+      } else {
+        // 下向きジャンプ矢印アイコン（この条文へジャンプ ↓）
+        const line = document.createElementNS(svgNS, 'line');
+        line.setAttribute('x1', '12');
+        line.setAttribute('y1', '5');
+        line.setAttribute('x2', '12');
+        line.setAttribute('y2', '19');
+        const poly = document.createElementNS(svgNS, 'polyline');
+        poly.setAttribute('points', '19 12 12 19 5 12');
+        svg.appendChild(line);
+        svg.appendChild(poly);
+      }
+      btn.appendChild(svg);
     }
 
-    btn.innerHTML = `${iconSvg}<span>${label}</span>`;
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = label == null ? '' : String(label);
+    btn.appendChild(labelSpan);
 
     // 直接のクリックリスナーもバインド（クローンされない状況での高速即時実行）
+    if (typeof onClick === 'function' || (icon === 'open' && url)) {
+      btn._egovDirectClick = true;
+    }
     btn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
@@ -1618,6 +2067,8 @@ window.egovExt = window.egovExt || {};
     document.addEventListener('click', (e) => {
       const btn = e.target && e.target.closest ? e.target.closest('.egov-ext-tip-action-btn') : null;
       if (!btn) return;
+      // 直接リスナーが生きているオリジナルボタンではそちらに処理を委ねる
+      if (btn._egovDirectClick) return;
 
       const action = btn.dataset.action;
       const url = btn.dataset.url;
@@ -1632,17 +2083,15 @@ window.egovExt = window.egovExt || {};
         e.preventDefault();
         e.stopPropagation();
         ext.jumpToDefinition(Number(btn.dataset.defIndex));
-      } else if (action === 'jump') {
+      } else if (action === 'jump' && targetId) {
         e.preventDefault();
         e.stopPropagation();
         if (ext.referenceTooltip) {
           ext.referenceTooltip.hide(0);
         }
-        if (targetId) {
-          const targetEl = ext.resolveTargetElement ? ext.resolveTargetElement(targetId) : (document.getElementById(targetId) || document.querySelector(`[name="${targetId}"]`));
-          if (targetEl && ext.fastSmoothScroll) {
-            ext.fastSmoothScroll(targetEl);
-          }
+        const targetEl = ext.resolveTargetElement ? ext.resolveTargetElement(targetId) : (document.getElementById(targetId) || document.querySelector(`[name="${targetId}"]`));
+        if (targetEl && ext.fastSmoothScroll) {
+          ext.fastSmoothScroll(targetEl);
         }
       }
     }, true);

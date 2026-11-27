@@ -200,7 +200,7 @@ window.egovExt = window.egovExt || {};
     const paragraphNums = [];
     const seenItemSentences = new Set();
     const seenItemTitles = new Set();
-    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+    const hasShadows = Boolean(ext.hasShadowRoots);
 
     const maybePromoteItemTitle = (sentence) => {
       if (!sentence || seenItemSentences.has(sentence)) return;

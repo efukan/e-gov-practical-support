@@ -208,7 +208,7 @@ window.egovExt = window.egovExt || {};
     const missingIds = [];
     tocMap.forEach((_, id) => {
       const byId = document.getElementById(id);
-      if (byId && (!ext.hasShadowRoots || !ext.hasShadowRoots() ? mainContent.contains(byId) : true)) {
+      if (byId && (!ext.hasShadowRoots ? mainContent.contains(byId) : true)) {
         elementsToTrack.push(byId);
       } else {
         missingIds.push(id);
@@ -216,8 +216,8 @@ window.egovExt = window.egovExt || {};
     });
     if (missingIds.length > 0) {
       const missingSet = new Set(missingIds);
-      const selector = (ext.hasShadowRoots && ext.hasShadowRoots()) ? '[id], a[name]' : 'a[name]';
-      const fallbackNodes = (ext.hasShadowRoots && ext.hasShadowRoots())
+      const selector = ext.hasShadowRoots ? '[id], a[name]' : 'a[name]';
+      const fallbackNodes = ext.hasShadowRoots
         ? ext.deepQuerySelectorAll(mainContent, selector)
         : mainContent.querySelectorAll(selector);
       for (let i = 0; i < fallbackNodes.length; i++) {

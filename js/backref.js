@@ -100,7 +100,7 @@ window.egovExt = window.egovExt || {};
    * @param {number} gen
    */
   function collectBackrefLinks(container) {
-    if (ext.hasShadowRoots && ext.hasShadowRoots() && ext.deepQuerySelectorAll) {
+    if (ext.hasShadowRoots && ext.deepQuerySelectorAll) {
       return ext.deepQuerySelectorAll(container, 'a[href]');
     }
     return container.querySelectorAll('a[href]');

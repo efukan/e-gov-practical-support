@@ -249,7 +249,7 @@ window.egovExt = window.egovExt || {};
         targetId: btnTargetId,
         onClick: () => {
           if (ext.referenceTooltip) {
-            ext.referenceTooltip.hide(0);
+            ext.referenceTooltip.hide(true);
           }
           if (ext.fastSmoothScroll) {
             ext.fastSmoothScroll(targetEl);

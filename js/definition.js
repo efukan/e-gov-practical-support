@@ -718,7 +718,7 @@ window.egovExt = window.egovExt || {};
         if (list) list.push(id); else g.headIds.set(h.key, [id]);
       });
     };
-    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+    const hasShadows = Boolean(ext.hasShadowRoots);
     const walk = (root) => {
       const children = root.children;
       if (!children) return;
@@ -1081,7 +1081,7 @@ window.egovExt = window.egovExt || {};
         // 2. 号の 2 列（「用語｜意義」）で定義された語
         // 大規模DOMでの [class*="_div_Subitem"] 全体走査を避け、'tem' を含むクラスだけ matches() 検証する
         const items = [];
-        const hasShadowsForItems = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+        const hasShadowsForItems = Boolean(ext.hasShadowRoots);
         const collectItems = (root) => {
           const children = root.children;
           if (!children) return;

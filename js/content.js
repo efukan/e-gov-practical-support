@@ -83,7 +83,7 @@ window.egovExt = window.egovExt || {};
    * 前回適用した本文テキスト加工設定のスナップショット。
    * 非テキスト系機能（マーカー・逆引き・被引用・お気に入り等）のトグル時に
    * 全文HTMLの巻き戻し（restoreAllOriginalHTML）と再変換を回避して即時反映させるために用いる。
-   * @type {{lawId: string, lawKey: string, horizontal: boolean, dim: boolean, conjunction: boolean, definition: boolean}|null}
+   * @type {{lawId: string, lawKey: string, horizontal: boolean, dim: boolean, conjunction: boolean, definition: boolean, parentDefinition: boolean}|null}
    */
   let lastAppliedTextSettings = null;
 
@@ -687,7 +687,8 @@ window.egovExt = window.egovExt || {};
       horizontalChanged ||
       lastAppliedTextSettings.dim !== !!ext.settings.dim ||
       lastAppliedTextSettings.conjunction !== !!ext.settings.conjunction ||
-      lastAppliedTextSettings.definition !== !!ext.settings.definition;
+      lastAppliedTextSettings.definition !== !!ext.settings.definition ||
+      (!!ext.settings.definition && lastAppliedTextSettings.parentDefinition !== (ext.settings.parentDefinition !== false));
 
     const forceReset = resetMode === true || (isSettingsUpdate && textSettingsChanged);
     const skipTextTransforms = isSettingsUpdate && !textSettingsChanged && !lawChanged;
@@ -845,7 +846,8 @@ window.egovExt = window.egovExt || {};
         horizontal: !!ext.settings.horizontal,
         dim: !!ext.settings.dim,
         conjunction: !!ext.settings.conjunction,
-        definition: !!ext.settings.definition
+        definition: !!ext.settings.definition,
+        parentDefinition: ext.settings.parentDefinition !== false
       };
     }
     

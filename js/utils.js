@@ -456,7 +456,7 @@ window.egovExt = window.egovExt || {};
 
     const found = ext.deepQuerySelectorAll(container, ext.BLOCK_SELECTOR);
     const titlebar = document.getElementById('titlebar');
-    const hasShadows = Boolean(ext.hasShadowRoots && ext.hasShadowRoots());
+    const hasShadows = Boolean(ext.hasShadowRoots);
     const skipMemo = new WeakMap();
     const results = [];
 
@@ -1176,7 +1176,7 @@ window.egovExt = window.egovExt || {};
   }
 
   function buildPrefixLookup(prefix, escapeAttr, state) {
-    const useDeep = Boolean(ext.hasShadowRoots && ext.hasShadowRoots() && ext.deepQuerySelectorAll);
+    const useDeep = Boolean(ext.hasShadowRoots && ext.deepQuerySelectorAll);
     let candidates;
     if (useDeep) {
       const selector = `[id^="${escapeAttr(prefix)}-"], [id^="${escapeAttr(prefix)}_"]`;
@@ -1362,7 +1362,7 @@ window.egovExt = window.egovExt || {};
   }
 
   function getShadowFallbackForState(id, state) {
-    if (!ext.hasShadowRoots || !ext.hasShadowRoots() || !ext.deepQuerySelectorAll) {
+    if (!ext.hasShadowRoots || !ext.deepQuerySelectorAll) {
       return null;
     }
     if (!state.shadowCache || state.shadowCache.doc !== document) {
@@ -2087,7 +2087,7 @@ window.egovExt = window.egovExt || {};
         e.preventDefault();
         e.stopPropagation();
         if (ext.referenceTooltip) {
-          ext.referenceTooltip.hide(0);
+          ext.referenceTooltip.hide(true);
         }
         const targetEl = ext.resolveTargetElement ? ext.resolveTargetElement(targetId) : (document.getElementById(targetId) || document.querySelector(`[name="${targetId}"]`));
         if (targetEl && ext.fastSmoothScroll) {

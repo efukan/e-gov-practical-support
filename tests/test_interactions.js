@@ -3225,6 +3225,163 @@ async function check(name, fn) {
     return `200条完走（dim=${dimCount}, conj=${conjCount}, def=${defCount}, backref=${backrefBtn.textContent}）＆復元確認`;
   });
 
+  await check('ShadowRoot 共存回帰: ページ内に open ShadowRoot が存在しても全モジュールが TypeError なく動作する', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="sidebar"><ul><li><a href="#Mp-Ch_1-At_1">第一条</a></li><li><a href="#Mp-Ch_1-At_2">第二条</a></li></ul></div>
+      <div class="main-content"><div class="LawBody">
+        <article class="article _div_Article" id="Mp-Ch_1-At_1">
+          <div class="_div_ArticleTitle"><span>第一条</span></div>
+          <div class="paragraph _div_Paragraph" id="Mp-Ch_1-At_1-Pr_1">
+            <div class="istitle"><span class="paragraphtitle">第一条　</span></div>
+            <div class="sentence">この法律において「基準対象」とは、第二条（括弧内の注記）及び<a href="#Mp-Ch_1-At_2">次条</a>に定めるものをいう。</div>
+          </div>
+        </article>
+        <article class="article _div_Article" id="Mp-Ch_1-At_2">
+          <div class="_div_ArticleTitle"><span>第二条</span></div>
+          <div class="paragraph _div_Paragraph" id="Mp-Ch_1-At_2-Pr_1">
+            <div class="istitle"><span class="paragraphtitle">第二条　</span></div>
+            <div class="sentence">基準対象に関する手続は、<a href="#Mp-Ch_1-At_1">前条</a>の規定による。</div>
+          </div>
+        </article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    const host = window.document.createElement('div');
+    host.id = 'third-party-ext-shadow-host';
+    host.attachShadow({ mode: 'open' });
+    window.document.body.appendChild(host);
+
+    // 他拡張機能等で open ShadowRoot が検出された状態を再現
+    ext.hasShadowRoots = true;
+    ext.settings = { ...ext.DEFAULT_SETTINGS, citation: false };
+
+    const container = ext.getLawContainer();
+    const blocks = ext.collectLeafBlocks(container);
+    if (blocks.length === 0) throw new Error('ShadowRoot 共存時に collectLeafBlocks が空を返しました');
+
+    ext.applyHorizontalConversion();
+    ext.enableDimParentheses();
+    ext.enableConjunctionHighlight();
+    ext.definitionExtractionCompleted = false;
+    await ext.extractDefinitionsAsync();
+    ext.enableDefinitionHighlighting();
+    ext.setupScrollSpy();
+    ext.enableBackrefs(true);
+
+    // 名前・短縮ID・Shadowフォールバック解決も例外なく通ること
+    if (!ext.resolveTargetElement('Mp-At_2')) {
+      throw new Error('ShadowRoot 共存時に resolveTargetElement が短縮IDを解決できませんでした');
+    }
+    if (ext.resolveTargetElement('Mp-At_9999') !== null) {
+      throw new Error('存在しないIDが誤一致しました');
+    }
+
+    const title1 = window.document.querySelector('#Mp-Ch_1-At_1 ._div_ArticleTitle span').textContent;
+    if (!title1.includes('第１条')) throw new Error(`横書き変換が未適用: ${title1}`);
+    if (window.document.querySelectorAll('.egov-ext-dimmed-text').length === 0) throw new Error('薄字化が未適用');
+    if (window.document.querySelectorAll('.egov-conjunction').length === 0) throw new Error('接続詞色分けが未適用');
+    if (window.document.querySelectorAll('.egov-definition-word').length === 0) throw new Error('定義語ハイライトが未適用');
+    if (window.document.querySelectorAll('.egov-ext-backref-btn').length === 0) throw new Error('法令内参照元が未適用');
+
+    return 'hasShadowRoots=true で全モジュール（utils/horizontal/dim/conjunction/definition/scrollspy/backref）が例外なく完走';
+  });
+
+  await check('設定差分回帰: parentDefinition のオン／オフ切替でテキスト変換（定義語再抽出）がスキップされず即時反映される', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="main-content"><div class="LawBody">
+        <article class="article _div_Article" id="Mp-At_1">
+          <div class="_div_ArticleTitle"><span>第一条</span></div>
+          <div class="paragraph _div_Paragraph" id="Mp-At_1-Pr_1">
+            <div class="sentence">この政令は、<a href="/law/415AC0000000057">個人情報保護法（以下「法」という。）</a>の施行について定める。</div>
+          </div>
+        </article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html, 'https://laws.e-gov.go.jp/law/415CO0000000507');
+
+    let extractCalls = 0;
+    const origExtract = ext.extractDefinitionsAsync;
+    ext.extractDefinitionsAsync = async () => {
+      extractCalls++;
+      ext.definitionExtractionCompleted = true;
+      ext.extractedLawId = '415CO0000000507';
+      ext.extractedLawKey = '/law/415CO0000000507';
+    };
+
+    try {
+      ext.settings = { ...ext.DEFAULT_SETTINGS, citation: false, definition: true, parentDefinition: true };
+      await ext._testContent.handleDynamicContent('settings');
+      const afterInit = extractCalls;
+
+      // 関係のない設定（favorite）の切替では再抽出されないこと
+      ext.settings = { ...ext.settings, favorite: false };
+      await ext._testContent.handleDynamicContent('settings');
+      if (extractCalls !== afterInit) {
+        throw new Error(`無関係設定の変更で不要な再抽出が発生: ${afterInit} -> ${extractCalls}`);
+      }
+
+      // parentDefinition を OFF にしたら再抽出が走ること
+      ext.settings = { ...ext.settings, parentDefinition: false };
+      await ext._testContent.handleDynamicContent('settings');
+      if (extractCalls !== afterInit + 1) {
+        throw new Error(`parentDefinition OFF 切替時に定義語再抽出がスキップされました: ${afterInit} -> ${extractCalls}`);
+      }
+
+      // parentDefinition を ON に戻しても再抽出が走ること
+      ext.settings = { ...ext.settings, parentDefinition: true };
+      await ext._testContent.handleDynamicContent('settings');
+      if (extractCalls !== afterInit + 2) {
+        throw new Error(`parentDefinition ON 切替時に定義語再抽出がスキップされました: ${afterInit + 1} -> ${extractCalls}`);
+      }
+    } finally {
+      ext.extractDefinitionsAsync = origExtract;
+    }
+    return 'parentDefinition トグル時の即時再抽出と無関係設定時のスキップ両立を確認';
+  });
+
+  await check('参照ポップアップ回帰: ジャンプボタン押下時にツールチップが遅延なく即座に閉じる', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="main-content"><div class="LawBody">
+        <article class="article _div_Article" id="Mp-At_1">
+          <div class="paragraph" id="Mp-At_1-Pr_1"><div class="sentence"><a id="ref-link" href="#Mp-At_2">第二条</a>参照</div></div>
+        </article>
+        <article class="article _div_Article" id="Mp-At_2">
+          <div class="paragraph" id="Mp-At_2-Pr_1"><div class="sentence">第二条の本文</div></div>
+        </article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = { ...ext.DEFAULT_SETTINGS, popup: true, citation: false };
+    ext.enablePopup();
+    ext.attachTooltip(ext.referenceTooltip);
+
+    const targetEl = window.document.getElementById('Mp-At_2');
+    const linkEl = window.document.getElementById('ref-link');
+    const content = ext._testReferPopup.buildPreviewContent(targetEl, linkEl, 'Mp-At_2');
+    ext.referenceTooltip.show(linkEl, content, true);
+    if (!ext.referenceTooltip.el.classList.contains('visible')) {
+      throw new Error('参照ツールチップが表示されませんでした');
+    }
+
+    // 1. 直接リスナーのジャンプボタン押下 → 同期的に即座に非表示
+    const jumpBtn = ext.referenceTooltip.el.querySelector('.egov-ext-btn-jump');
+    if (!jumpBtn) throw new Error('ジャンプボタンが見つかりません');
+    jumpBtn.click();
+    if (ext.referenceTooltip.el.classList.contains('visible')) {
+      throw new Error('直接ジャンプボタン押下直後にツールチップが即座に閉じませんでした（hide(0) 回帰）');
+    }
+
+    // 2. cloneNode(true) 経由の委譲ハンドラでも即座に非表示
+    const clonedContent = content.cloneNode(true);
+    ext.referenceTooltip.show(linkEl, clonedContent, true);
+    const clonedBtn = ext.referenceTooltip.el.querySelector('.egov-ext-btn-jump');
+    clonedBtn.click();
+    if (ext.referenceTooltip.el.classList.contains('visible')) {
+      throw new Error('クローン経由ジャンプボタン押下直後にツールチップが即座に閉じませんでした');
+    }
+    return '直接・委譲の両経路でジャンプ押下時の即時非表示を確認';
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

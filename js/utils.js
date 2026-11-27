@@ -1128,6 +1128,66 @@ window.egovExt = window.egovExt || {};
   };
 
   /**
+   * 文書順に並んだ要素群から、rect.bottom > threshold を満たす最初の可視要素のインデックスを二分探索で求める。
+   * 折り畳み改正附則など display: none（width===0 && height===0）の領域が混在しても単調性破綻を防ぐ。
+   * @param {ArrayLike<Element>} list
+   * @param {number} threshold
+   * @returns {{lo: number, hi: number, fallbackLinear: boolean}}
+   */
+  ext.binarySearchFirstVisibleAfter = function(list, threshold) {
+    let lo = 0;
+    let hi = list.length;
+    const isHiddenRect = (r) => r.width === 0 && r.height === 0;
+
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const rect = list[mid].getBoundingClientRect();
+      if (isHiddenRect(rect)) {
+        let probe = -1;
+        let probeRect = null;
+        for (let step = 1; step <= 32 && (mid - step >= lo || mid + step < hi); step++) {
+          if (mid - step >= lo) {
+            const r = list[mid - step].getBoundingClientRect();
+            if (!isHiddenRect(r)) { probe = mid - step; probeRect = r; break; }
+          }
+          if (mid + step < hi) {
+            const r = list[mid + step].getBoundingClientRect();
+            if (!isHiddenRect(r)) { probe = mid + step; probeRect = r; break; }
+          }
+        }
+        if (probe === -1) {
+          const loVis = !isHiddenRect(list[lo].getBoundingClientRect());
+          const hiVis = !isHiddenRect(list[hi - 1].getBoundingClientRect());
+          if (loVis && !hiVis) {
+            hi = mid;
+            continue;
+          }
+          if (!loVis && hiVis) {
+            lo = mid + 1;
+            continue;
+          }
+          if (!loVis && !hiVis) {
+            return { lo, hi, fallbackLinear: false };
+          }
+          return { lo: 0, hi: list.length, fallbackLinear: true };
+        }
+        if (probeRect.bottom > threshold) {
+          hi = probe;
+        } else {
+          lo = probe + 1;
+        }
+        continue;
+      }
+      if (rect.bottom > threshold) {
+        hi = mid;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return { lo, hi, fallbackLinear: false };
+  };
+
+  /**
    * 要素の上端が、スクロール枠の上端から何 px 下にあるか
    * @param {Element} el
    * @param {Element} scroller

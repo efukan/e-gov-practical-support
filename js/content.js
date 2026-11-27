@@ -227,27 +227,33 @@ window.egovExt = window.egovExt || {};
         const coarseBlocks = container.querySelectorAll(coarseSelectors);
         if (coarseBlocks.length > 64) {
           // 巨大法令では粗粒度のセクションを二分探索し、getBoundingClientRect() による強制リフローを数万回から約30回へ削減する
-          let lo = 0;
-          let hi = coarseBlocks.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            const rect = coarseBlocks[mid].getBoundingClientRect();
-            if (rect.bottom > headerOffset) {
-              hi = mid;
-            } else {
-              lo = mid + 1;
+          // 折り畳み改正附則（display: none）の混在にも対応した binarySearchFirstVisibleAfter を用いる
+          const bs = ext.binarySearchFirstVisibleAfter
+            ? ext.binarySearchFirstVisibleAfter(coarseBlocks, headerOffset)
+            : { lo: 0, hi: coarseBlocks.length, fallbackLinear: true };
+          if (bs.fallbackLinear) {
+            evaluateCandidates(coarseBlocks);
+          } else {
+            const subCandidates = [];
+            const seenSec = new Set();
+            const collectNear = (center) => {
+              const from = Math.max(0, center - 1);
+              const to = Math.min(coarseBlocks.length - 1, center + 1);
+              for (let k = from; k <= to; k++) {
+                const sec = coarseBlocks[k];
+                if (seenSec.has(sec)) continue;
+                seenSec.add(sec);
+                if (sec.matches && sec.matches(fineSelectors)) subCandidates.push(sec);
+                const inner = sec.querySelectorAll(fineSelectors);
+                for (let j = 0; j < inner.length; j++) subCandidates.push(inner[j]);
+              }
+            };
+            collectNear(bs.lo);
+            if (bs.hi !== bs.lo && bs.hi < coarseBlocks.length) {
+              collectNear(bs.hi);
             }
+            evaluateCandidates(subCandidates);
           }
-          const subCandidates = [];
-          const from = Math.max(0, lo - 1);
-          const to = Math.min(coarseBlocks.length - 1, lo + 1);
-          for (let k = from; k <= to; k++) {
-            const sec = coarseBlocks[k];
-            if (sec.matches && sec.matches(fineSelectors)) subCandidates.push(sec);
-            const inner = sec.querySelectorAll(fineSelectors);
-            for (let j = 0; j < inner.length; j++) subCandidates.push(inner[j]);
-          }
-          evaluateCandidates(subCandidates);
         } else {
           let candidateBlocks = Array.from(container.querySelectorAll(fineSelectors));
           if (candidateBlocks.length === 0) {
@@ -667,6 +673,7 @@ window.egovExt = window.egovExt || {};
 
     const isLawPage = ext.checkIfLawPage();
     const currentUrl = window.location.href;
+    lastHistoryHref = currentUrl;
     const urlChanged = currentUrl !== lastObservedUrl;
     if (urlChanged) {
       lastObservedUrl = currentUrl;
@@ -1099,9 +1106,11 @@ window.egovExt = window.egovExt || {};
     window.addEventListener('popstate', () => {
       // 同じ法令の中で # だけが戻る・進む場合に全機能を巻き戻して掛け直すと、
       // 本文の高さが一斉に変わって戻った先の位置がずれる。法令またはバージョンが変わったときだけやり直す
+      lastHistoryHref = window.location.href;
       handleDynamicContent(hasLawPageChanged());
     });
     window.addEventListener('hashchange', () => {
+      lastHistoryHref = window.location.href;
       handleDynamicContent(false);
     });
 

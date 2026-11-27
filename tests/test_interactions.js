@@ -3410,7 +3410,7 @@ async function check(name, fn) {
       const term = `試験定義用語_${i}`;
       const defObj = { term, element: window.document.getElementById('Mp-At_2-Pr_1'), source: '第二条', scope: { kind: 'global' }, index: ext.definitionList.length };
       ext.definitionList.push(defObj);
-      ext.definitionMap.set(term, [defObj]);
+      ext.definitionMap.set(term, defObj);
     }
     ext.enableDefinitionHighlighting();
     const drain = async () => {
@@ -3567,6 +3567,212 @@ async function check(name, fn) {
       throw new Error(`backref 単独切替で無関係処理が再実行されました: scrollspy=${spyCalls}, settingsBtn=${settingsBtnCalls}, headerOffset=${headerOffsetCalls}`);
     }
     return 'backref 単一トグル時に ScrollSpy・設定ボタン・ヘッダー計測が0回スキップされることを確認';
+  });
+
+  await check('再レビュー回帰: ScrollSpy 遅延描画条文の再監視と teardownScrollSpy でのハイライト解除', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="sidebar"><ul>
+        <li class="tocitem" id="toc-1"><a href="#Mp-At_1">第一条</a></li>
+        <li class="tocitem" id="toc-2"><a href="#Mp-At_2">第二条</a></li>
+      </ul></div>
+      <div class="main-content"><div class="LawBody">
+        <article class="article" id="Mp-At_1"><div class="sentence">第一条</div></article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    // init() で張られた初期 Observer を一度解除してから MockIO を差し替える
+    ext.teardownScrollSpy();
+    const observedSets = [];
+    let lastCallback = null;
+    window.IntersectionObserver = class MockIO {
+      constructor(cb) {
+        this._observed = new Set();
+        observedSets.push(this._observed);
+        lastCallback = cb;
+      }
+      observe(el) { this._observed.add(el); }
+      disconnect() {}
+    };
+    global.IntersectionObserver = window.IntersectionObserver;
+
+    // 初回: Mp-At_2 は未描画のため Mp-At_1 のみ監視される
+    ext.setupScrollSpy();
+    if (observedSets.length !== 1 || observedSets[0].size !== 1) {
+      throw new Error(`初回の監視件数が不正: observers=${observedSets.length}, count=${observedSets[0]?.size}`);
+    }
+
+    // 後から Mp-At_2 が本文に追加されたら、サイドバー件数が同じでも再構築して監視対象に含めること
+    const art2 = window.document.createElement('article');
+    art2.className = 'article';
+    art2.id = 'Mp-At_2';
+    art2.innerHTML = '<div class="sentence">第二条</div>';
+    window.document.querySelector('.LawBody').appendChild(art2);
+
+    ext.setupScrollSpy();
+    if (observedSets.length !== 2 || !observedSets[1].has(art2)) {
+      throw new Error(`遅延描画された Mp-At_2 が監視対象に追加されませんでした: observers=${observedSets.length}`);
+    }
+
+    // 擬似交差でアクティブハイライトを付けてから teardownScrollSpy → クラスが確実に外れること
+    lastCallback([{ isIntersecting: true, target: art2 }]);
+    await new Promise(r => setTimeout(r, 20));
+    const link2 = window.document.querySelector('#toc-2 a');
+    const item2 = window.document.querySelector('#toc-2');
+    if (!link2.classList.contains('active-spy') || !item2.classList.contains('active-spy-parent')) {
+      throw new Error('ScrollSpy のアクティブクラスが付与されませんでした');
+    }
+    ext.teardownScrollSpy();
+    if (link2.classList.contains('active-spy') || item2.classList.contains('active-spy-parent')) {
+      throw new Error('teardownScrollSpy 後に active-spy / active-spy-parent が残留しています');
+    }
+    return '遅延描画条文の監視追従と teardownScrollSpy 時のハイライト完全解除を確認';
+  });
+
+  await check('再レビュー回帰: pushState → popstate → 再 pushState でも履歴遷移がスキップされない', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML, { url: 'https://laws.e-gov.go.jp/law/322AC0000000067' });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { citation: false, definition: false });
+
+    const origEnableBackrefs = ext.enableBackrefs;
+    let backrefLawIds = [];
+    ext.enableBackrefs = function(...args) {
+      backrefLawIds.push(ext.getLawIdFromUrl(window.location.href));
+      return origEnableBackrefs.apply(this, args);
+    };
+    try {
+      // A -> B (pushState)
+      window.history.pushState({}, '', '/law/325AC0000000201');
+      // B -> A (popstate を模擬: replaceState せず history/location を戻す)
+      window.history.back();
+      await new Promise(r => setTimeout(r, 20));
+      // 念のため popstate 発火後に A に戻っていることを確認
+      if (ext.getLawIdFromUrl(window.location.href) !== '322AC0000000067') {
+        throw new Error(`back() 後のURLが想定外: ${window.location.href}`);
+      }
+      backrefLawIds = [];
+      // A -> B (再度 pushState: 以前は lastHistoryHref が B のまま残りスキップされた)
+      window.history.pushState({}, '', '/law/325AC0000000201');
+      if (!backrefLawIds.includes('325AC0000000201')) {
+        throw new Error('popstate 後の再 pushState で handleDynamicContent がスキップされました');
+      }
+    } finally {
+      ext.enableBackrefs = origEnableBackrefs;
+    }
+    return 'pushState → popstate → 再 pushState で lastHistoryHref が正しく同期されることを確認';
+  });
+
+  await check('再レビュー回帰: 折り畳み改正附則(display:none)大量混在時の二分探索と article.law 誤認防止', async () => {
+    const mainArts = Array.from({ length: 80 }, (_, i) =>
+      `<article class="article" id="Mp-At_${i + 1}"><div class="sentence">本則第${i + 1}条</div></article>`
+    ).join('');
+    const collapsedSuppl = Array.from({ length: 240 }, (_, i) =>
+      `<article class="article" id="400AC0000000001-Sp-At_${i + 1}"><div class="sentence">附則第${i + 1}条</div></article>`
+    ).join('');
+    const html = `<!DOCTYPE html><html><body>
+      <div class="main-content">
+        <article class="law" id="325AC0000000226">
+          <div class="LawBody">${mainArts}${collapsedSuppl}</div>
+        </article>
+      </div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    const posMap = new WeakMap();
+    Array.from(window.document.querySelectorAll('article.article')).forEach((el, idx) => {
+      if (idx < 80) posMap.set(el, idx * 200);
+      else posMap.set(el, null); // 折り畳み display: none
+    });
+    window.HTMLElement.prototype.getBoundingClientRect = function() {
+      if (this === window.document.body) return { top: 0, bottom: 16000, left: 0, right: 1200, width: 1200, height: 16000 };
+      if (posMap.has(this)) {
+        const y = posMap.get(this);
+        if (y === null) return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+        const top = y - (window.scrollY || 0);
+        return { top, bottom: top + 180, left: 0, right: 900, width: 900, height: 180 };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    Object.defineProperty(window, 'scrollY', { value: 5800, configurable: true, writable: true });
+    Object.defineProperty(window, 'pageYOffset', { value: 5800, configurable: true, writable: true });
+
+    // 1. elementFromPoint が空振りしても、末尾240件の非表示附則に引っ張られず本則第30条を特定すること
+    window.document.elementFromPoint = () => null;
+    const bsId = ext.resolveCurrentProvisionId();
+    if (bsId !== 'Mp-At_30') {
+      throw new Error(`折り畳み附則混在時の二分探索失敗: got=${bsId}, expected=Mp-At_30`);
+    }
+
+    // 2. elementFromPoint が article.law 直下の見出し等に当たっても article.law の ID を条文IDとして返さないこと
+    const lawEl = window.document.querySelector('article.law');
+    window.document.elementFromPoint = () => lawEl;
+    const idOnLawWrapper = ext.resolveCurrentProvisionId();
+    if (idOnLawWrapper === '325AC0000000226') {
+      throw new Error('article.law のIDが条文IDとして誤認されました');
+    }
+    return `折り畳み240件混在で ${bsId} を正確に特定・article.law 誤認も防止を確認`;
+  });
+
+  await check('再レビュー回帰: horizontal.js 高速収集での section/article 直下 span 変換・jump.js 特殊文字耐性・definition.js 空白入り語セル', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="main-content"><div class="LawBody">
+        <section class="Article" id="Mp-At_1">
+          <span class="ArticleTitle">第一条</span>
+          <div class="_div_ParagraphSentence">第二条において次の各号に掲げる用語の意義は、それぞれ当該各号に定めるところによる。</div>
+          <div id="Mp-At_1-Pr_1-It_1" class="_div_ItemSentence"><span style="font-weight:bold;">一</span>　<span>土　地</span>　<span>宅地をいう。</span></div>
+        </section>
+        <div id="Mp-At_5" class="_div_Article">隠れ第5条</div>
+        <div id="Mp-At_5" class="_div_Article">可視第5条</div>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, horizontal: true, jump: true, definition: true, citation: false });
+    ext.disableCitations();
+    ext.disableDefinitionHighlighting();
+    ext.restoreAllOriginalHTML();
+
+    // 1. horizontal.js collectAllTargetsFast で <section> 直下の <span class="ArticleTitle"> が変換されること
+    ext.applyHorizontalConversion();
+    const drainHoriz = async () => {
+      for (let g = 0; g < 100; g++) {
+        if (!ext.activeTasks.horizontal_leaf && !ext.activeTasks.horizontal_item) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+    };
+    await drainHoriz();
+    const titleSpan = window.document.querySelector('section.Article > span.ArticleTitle');
+    if (titleSpan.textContent !== '第１条') {
+      throw new Error(`section直下spanが変換されていません: ${titleSpan.textContent}`);
+    }
+
+    // 2. jump.js: 特殊文字入力で例外を投げないこと、同名重複IDで先頭非表示なら後続の可視要素へ飛ぶこと
+    ext.setupJumpSearch();
+    const dupes = window.document.querySelectorAll('[id="Mp-At_5"]');
+    dupes[0].checkVisibility = () => false;
+    dupes[1].checkVisibility = () => true;
+    let jumpedTarget = null;
+    ext.fastSmoothScroll = (el) => { jumpedTarget = el; };
+    const input = window.document.querySelector('.egov-ext-jump-input');
+    input.value = '1"2]3\\';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    input.value = '5';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    if (jumpedTarget !== dupes[1]) {
+      throw new Error('同名重複IDで後続の可視要素へジャンプできませんでした');
+    }
+
+    // 3. definition.js: 旧様式2列定義の語セル内に空白があっても宣言装飾 (.egov-definition-decl) が付くこと
+    await ext.extractDefinitionsAsync();
+    ext.enableDefinitionHighlighting();
+    for (let g = 0; g < 100; g++) {
+      if (!ext.activeTasks.definitionHighlight) break;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    const declSpan = window.document.querySelector('#Mp-At_1-Pr_1-It_1 .egov-definition-decl');
+    if (!declSpan || declSpan.textContent !== '土　地') {
+      throw new Error(`空白入り語セルに宣言装飾が付いていません: ${declSpan ? declSpan.textContent : 'なし'}`);
+    }
+
+    return 'section直下span変換・jump特殊文字/重複ID可視解決・空白入り語セル宣言装飾の全てを確認';
   });
 
   console.log('\n==========================================');

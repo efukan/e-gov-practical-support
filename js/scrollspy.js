@@ -30,6 +30,9 @@ window.egovExt = window.egovExt || {};
   let observedTocCount = -1;
   let observedFirstLink = null;
   let observedLastLink = null;
+  let observedMissingCount = 0;
+  let observedFirstTracked = null;
+  let observedLastTracked = null;
   /** 前回ハイライトしていた目次リンクと親要素（全DOM querySelectorAll を廃止して O(1) 切替） */
   let prevActiveLink = null;
   let prevActiveParent = null;
@@ -55,13 +58,22 @@ window.egovExt = window.egovExt || {};
       scrollDeferTarget = null;
       scrollDeferListener = null;
     }
+    if (prevActiveLink) {
+      prevActiveLink.classList.remove('active-spy');
+      prevActiveLink = null;
+    }
+    if (prevActiveParent) {
+      prevActiveParent.classList.remove('active-spy-parent');
+      prevActiveParent = null;
+    }
     observedMainContent = null;
     observedSidebar = null;
     observedTocCount = -1;
     observedFirstLink = null;
     observedLastLink = null;
-    prevActiveLink = null;
-    prevActiveParent = null;
+    observedMissingCount = 0;
+    observedFirstTracked = null;
+    observedLastTracked = null;
   };
 
   /**
@@ -77,9 +89,13 @@ window.egovExt = window.egovExt || {};
       return;
     }
 
-    // すでに同一の本文・目次構造を監視中であれば、数千要素の Observer 再構築を丸ごとスキップする
+    // すでに同一の本文・目次構造を過不足なく監視中であれば、数千要素の Observer 再構築を丸ごとスキップする
+    // （未解決の目次先が残っていた場合や監視対象が差し替わった場合はスキップせず再構築する）
     if (ext.scrollSpyObserver && observedMainContent === mainContent && observedSidebar === sidebar &&
-        mainContent.isConnected && sidebar.isConnected) {
+        mainContent.isConnected && sidebar.isConnected &&
+        observedMissingCount === 0 &&
+        (!observedFirstTracked || observedFirstTracked.isConnected) &&
+        (!observedLastTracked || observedLastTracked.isConnected)) {
       const currentAnchors = !ext.hasShadowRoots
         ? sidebar.getElementsByTagName('a')
         : ext.deepQuerySelectorAll(sidebar, 'a');
@@ -318,7 +334,7 @@ window.egovExt = window.egovExt || {};
     const missingIds = [];
     tocMap.forEach((_, id) => {
       const byId = document.getElementById(id);
-      if (byId && (!ext.hasShadowRoots ? mainContent.contains(byId) : true)) {
+      if (byId && mainContent.contains(byId)) {
         elementsToTrack.push(byId);
       } else {
         missingIds.push(id);
@@ -340,6 +356,9 @@ window.egovExt = window.egovExt || {};
         }
       }
     }
+    observedMissingCount = Math.max(0, tocMap.size - elementsToTrack.length);
+    observedFirstTracked = elementsToTrack[0] || null;
+    observedLastTracked = elementsToTrack[elementsToTrack.length - 1] || null;
     elementsToTrack.forEach(el => ext.scrollSpyObserver.observe(el));
   };
 

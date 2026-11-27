@@ -880,6 +880,8 @@ window.egovExt = window.egovExt || {};
    * @type {WeakMap<Element, Object>}
    */
   let termCells = new WeakMap();
+  /** 旧様式で子要素に termCells を持つ末端ブロック（語セル内に空白があってもスキップしないため） */
+  let termCellBlocks = new WeakSet();
 
   /**
    * 鉤括弧で宣言した箇所（「以下「X」という」の X）。ブロック → [{start, end, def}]（ブロックの文字列の中の位置）。
@@ -1008,6 +1010,7 @@ window.egovExt = window.egovExt || {};
         const defsByTerm = new Map();
         const list = [];
         const newTermCells = new WeakMap();
+        const newTermCellBlocks = new WeakSet();
         const newDeclSites = new WeakMap();
         const seen = new WeakMap();
 
@@ -1140,7 +1143,10 @@ window.egovExt = window.egovExt || {};
             });
             if (!firstDef) firstDef = def;
           }
-          if (firstDef) newTermCells.set(cols.termEl, firstDef);
+          if (firstDef) {
+            newTermCells.set(cols.termEl, firstDef);
+            newTermCellBlocks.add(item);
+          }
         }, 150, { readOnly: true });
         if (state2 && state2.cancelled) {
           ext.definitionExtractionCompleted = false;
@@ -1172,6 +1178,7 @@ window.egovExt = window.egovExt || {};
         ext.definitionDefs = defsByTerm;
         ext.definitionList = list;
         termCells = newTermCells;
+        termCellBlocks = newTermCellBlocks;
         declSites = newDeclSites;
         defHighlightGen++;
 
@@ -1813,7 +1820,7 @@ window.egovExt = window.egovExt || {};
 
       const hasDecl = declSites.has(block);
       const hasTerm = hasAnyTermInText(blockText, trieRoot, headBitmap);
-      const isCellDef = (!hasDecl && !hasTerm) ? Boolean(cellDefOfBlock(block)) : false;
+      const isCellDef = (!hasDecl && !hasTerm) ? (termCellBlocks.has(block) || Boolean(cellDefOfBlock(block))) : false;
       if (!hasDecl && !hasTerm && !isCellDef) {
         block._egov_defGen = currentGen;
         block._egov_defText = blockText;

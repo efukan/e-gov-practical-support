@@ -268,8 +268,9 @@ window.egovExt = window.egovExt || {};
             let fallbackId = '';
             while (cur && cur !== document.body && cur !== container) {
               if (cur.id) {
-                if (cur.tagName === 'ARTICLE' ||
-                    (cur.classList && (cur.classList.contains('Article') || cur.classList.contains('_div_Article')))) {
+                const isArticleEl = (cur.tagName === 'ARTICLE' && !(cur.classList && cur.classList.contains('law'))) ||
+                    (cur.classList && (cur.classList.contains('Article') || cur.classList.contains('_div_Article')));
+                if (isArticleEl) {
                   return cur.id;
                 }
                 if (!fallbackId && (cur.id.startsWith('Mp-') || cur.id.includes('-Sp-')) && cur.id.includes('At_')) {
@@ -284,7 +285,7 @@ window.egovExt = window.egovExt || {};
       }
 
       // 2. フォールバック: 条文単位の要素だけを二分探索（O(log N) 回の getBoundingClientRect で特定）
-      let articles = container.querySelectorAll('article[id], section.Article[id], ._div_Article[id], .Article[id]');
+      let articles = container.querySelectorAll('article[id]:not(.law), section.Article[id], ._div_Article[id], .Article[id]');
       if (articles.length === 0) {
         articles = container.querySelectorAll('[id^="Mp-"][id*="At_"], [id*="-Sp-"][id*="At_"]');
       }
@@ -301,23 +302,24 @@ window.egovExt = window.egovExt || {};
           if (dist < bestDist) {
             bestDist = dist;
             bestId = el.id;
-            if (dist === 0 && (el.tagName === 'ARTICLE' || (el.classList && (el.classList.contains('Article') || el.classList.contains('_div_Article'))))) break;
+            const isArticleEl = (el.tagName === 'ARTICLE' && !(el.classList && el.classList.contains('law'))) ||
+              (el.classList && (el.classList.contains('Article') || el.classList.contains('_div_Article')));
+            if (dist === 0 && isArticleEl) break;
           }
         }
       };
       if (articles.length > 32) {
-        let lo = 0;
-        let hi = articles.length;
-        while (lo < hi) {
-          const mid = (lo + hi) >>> 1;
-          const rect = articles[mid].getBoundingClientRect();
-          if (rect.bottom > viewportTop + 8) {
-            hi = mid;
-          } else {
-            lo = mid + 1;
+        const bs = ext.binarySearchFirstVisibleAfter
+          ? ext.binarySearchFirstVisibleAfter(articles, viewportTop + 8)
+          : { lo: 0, hi: articles.length, fallbackLinear: true };
+        if (bs.fallbackLinear) {
+          evalRange(0, articles.length - 1);
+        } else {
+          evalRange(Math.max(0, bs.lo - 2), Math.min(articles.length - 1, bs.lo + 4));
+          if (!bestId && bs.hi !== bs.lo && bs.hi < articles.length) {
+            evalRange(Math.max(0, bs.hi - 1), Math.min(articles.length - 1, bs.hi + 4));
           }
         }
-        evalRange(Math.max(0, lo - 2), Math.min(articles.length - 1, lo + 4));
       } else {
         evalRange(0, articles.length - 1);
       }

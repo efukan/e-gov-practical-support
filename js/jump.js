@@ -182,6 +182,21 @@ window.egovExt = window.egovExt || {};
       // prefix (Mp または Sp) を厳密に一致させ、本則と附則の誤爆を防止する
       const hyphen = normalized.replace(/_/g, '-');
       const lawId = isSuppl && ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : '';
+      const escapeAttr = (s) => String(s).replace(/["\\]/g, '\\$&');
+      const safeQueryAll = (sel) => {
+        try { return document.querySelectorAll(sel); } catch (e) { return []; }
+      };
+      const safeDeepQueryAll = (sel) => {
+        try {
+          return ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, sel) : Array.from(document.querySelectorAll(sel));
+        } catch (e) {
+          return [];
+        }
+      };
+      const escPrefix = escapeAttr(prefix);
+      const escNorm = escapeAttr(normalized);
+      const escHyphen = escapeAttr(hyphen);
+      const escLawId = escapeAttr(lawId);
 
       if (!ext.hasShadowRoots) {
         // 2a. O(1) ネイティブハッシュ検索: getElementById / getElementsByName で完全一致を即時解決
@@ -201,7 +216,14 @@ window.egovExt = window.egovExt || {};
         for (let i = 0; i < directIds.length; i++) {
           const id = directIds[i];
           const el = document.getElementById(id);
-          if (el && isVisible(el)) return el;
+          if (el) {
+            if (isVisible(el)) return el;
+            // 同名重複IDで先頭が非表示の稀なケースのみ後続の可視要素を確認する
+            const dupes = safeQueryAll(`[id="${escapeAttr(id)}"]`);
+            for (let j = 0; j < dupes.length; j++) {
+              if (isVisible(dupes[j])) return dupes[j];
+            }
+          }
         }
         if (typeof document.getElementsByName === 'function') {
           const directNames = [`${prefix}-At_${normalized}`, `${prefix}_At_${normalized}`];
@@ -216,18 +238,18 @@ window.egovExt = window.egovExt || {};
         // 2b. 深層階層IDの絞り込み探索（例: Mp-Pa_2-...-At_423、法令ID-Sp-At_1）
         //     属性ワイルドカードの回数を最小限（通常2回）に抑え、25万ノードの重複全走査を防ぐ
         const deepIdSelectors = [
-          `[id^="${prefix}-"][id$="-At_${normalized}"]`,
-          `[id^="${prefix}_"][id$="_At_${normalized}"]`
+          `[id^="${escPrefix}-"][id$="-At_${escNorm}"]`,
+          `[id^="${escPrefix}_"][id$="_At_${escNorm}"]`
         ];
         if (isSuppl) {
-          deepIdSelectors.push(`[id$="-Sp-At_${normalized}"]`);
+          deepIdSelectors.push(`[id$="-Sp-At_${escNorm}"]`);
           if (hyphen !== normalized) {
-            deepIdSelectors.push(`[id$="-Sp-At_${hyphen}"]`);
+            deepIdSelectors.push(`[id$="-Sp-At_${escHyphen}"]`);
           }
-          deepIdSelectors.push(`[id$="-Sp-Pr_${normalized}"]`);
+          deepIdSelectors.push(`[id$="-Sp-Pr_${escNorm}"]`);
         }
         for (let i = 0; i < deepIdSelectors.length; i++) {
-          const found = document.querySelectorAll(deepIdSelectors[i]);
+          const found = safeQueryAll(deepIdSelectors[i]);
           for (let j = 0; j < found.length; j++) {
             if (isVisible(found[j])) return found[j];
           }
@@ -235,45 +257,45 @@ window.egovExt = window.egovExt || {};
 
         // 旧様式の <a name="Mp-...-At_N"> は a タグ限定で走査（全25万要素の [name] 走査を回避）
         const deepNameSelectors = [
-          `a[name^="${prefix}-"][name$="-At_${normalized}"]`,
-          `a[name^="${prefix}_"][name$="_At_${normalized}"]`
+          `a[name^="${escPrefix}-"][name$="-At_${escNorm}"]`,
+          `a[name^="${escPrefix}_"][name$="_At_${escNorm}"]`
         ];
         for (let i = 0; i < deepNameSelectors.length; i++) {
-          const found = document.querySelectorAll(deepNameSelectors[i]);
+          const found = safeQueryAll(deepNameSelectors[i]);
           for (let j = 0; j < found.length; j++) {
             if (isVisible(found[j])) return found[j];
           }
         }
       } else {
         const candidateSelectors = [
-          `[id="${prefix}-At_${normalized}"]`,
-          `[id="${prefix}_At_${normalized}"]`,
-          `[name="${prefix}-At_${normalized}"]`,
-          `[name="${prefix}_At_${normalized}"]`,
-          `[id="${prefix}-At_${hyphen}"]`,
-          `[id="${prefix}_At_${hyphen}"]`,
-          `[id="${prefix}-Pr_${normalized}"]`,
-          `[id="${prefix}_Pr_${normalized}"]`,
-          `[id^="${prefix}-"][id$="-At_${normalized}"]`,
-          `[id^="${prefix}_"][id$="_At_${normalized}"]`,
-          `[name^="${prefix}-"][name$="-At_${normalized}"]`,
-          `[name^="${prefix}_"][name$="_At_${normalized}"]`
+          `[id="${escPrefix}-At_${escNorm}"]`,
+          `[id="${escPrefix}_At_${escNorm}"]`,
+          `[name="${escPrefix}-At_${escNorm}"]`,
+          `[name="${escPrefix}_At_${escNorm}"]`,
+          `[id="${escPrefix}-At_${escHyphen}"]`,
+          `[id="${escPrefix}_At_${escHyphen}"]`,
+          `[id="${escPrefix}-Pr_${escNorm}"]`,
+          `[id="${escPrefix}_Pr_${escNorm}"]`,
+          `[id^="${escPrefix}-"][id$="-At_${escNorm}"]`,
+          `[id^="${escPrefix}_"][id$="_At_${escNorm}"]`,
+          `[name^="${escPrefix}-"][name$="-At_${escNorm}"]`,
+          `[name^="${escPrefix}_"][name$="_At_${escNorm}"]`
         ];
         if (isSuppl) {
           if (lawId) {
             candidateSelectors.unshift(
-              `[id="${lawId}-Sp-At_${normalized}"]`,
-              `[id="${lawId}-Sp-Pr_${normalized}"]`
+              `[id="${escLawId}-Sp-At_${escNorm}"]`,
+              `[id="${escLawId}-Sp-Pr_${escNorm}"]`
             );
           }
           candidateSelectors.push(
-            `[id$="-Sp-At_${normalized}"]`,
-            `[id$="-Sp-At_${hyphen}"]`,
-            `[id$="-Sp-Pr_${normalized}"]`
+            `[id$="-Sp-At_${escNorm}"]`,
+            `[id$="-Sp-At_${escHyphen}"]`,
+            `[id$="-Sp-Pr_${escNorm}"]`
           );
         }
         for (const sel of candidateSelectors) {
-          const found = ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, sel) : Array.from(document.querySelectorAll(sel));
+          const found = safeDeepQueryAll(sel);
           const el = found.find(isVisible);
           if (el) return el;
         }

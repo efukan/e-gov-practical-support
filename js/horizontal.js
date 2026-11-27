@@ -292,20 +292,26 @@ window.egovExt = window.egovExt || {};
         return metaMemo.get(el) || { skip: false, inTitle: false, inSidebar: initInSidebar };
       };
 
+      const seenInlineLeaves = new WeakSet();
+      const tryAddInlineLeaf = (ch) => {
+        if (!ch || seenInlineLeaves.has(ch)) return;
+        const tag = ch.tagName;
+        if (tag !== 'SPAN' && tag !== 'A') return;
+        const cls = typeof ch.className === 'string' ? ch.className : '';
+        if (cls.includes('egov-')) return;
+        const meta = getMeta(ch);
+        if (meta.skip || meta.inTitle) return;
+        if (ch.firstElementChild && ch.querySelector(ext.BLOCK_SELECTOR)) return;
+        seenInlineLeaves.add(ch);
+        leafBlocks.push(ch);
+        leafSidebarFlags.push(meta.inSidebar);
+      };
+
       const collectDirectInlineLeaves = (parentEl) => {
         const children = parentEl.children;
         if (!children) return;
         for (let ci = 0; ci < children.length; ci++) {
-          const ch = children[ci];
-          const tag = ch.tagName;
-          if (tag !== 'SPAN' && tag !== 'A') continue;
-          const cls = typeof ch.className === 'string' ? ch.className : '';
-          if (cls.includes('egov-')) continue;
-          const meta = getMeta(ch);
-          if (meta.skip || meta.inTitle) continue;
-          if (ch.firstElementChild && ch.querySelector(ext.BLOCK_SELECTOR)) continue;
-          leafBlocks.push(ch);
-          leafSidebarFlags.push(meta.inSidebar);
+          tryAddInlineLeaf(children[ci]);
         }
       };
 
@@ -352,13 +358,12 @@ window.egovExt = window.egovExt || {};
         }
       }
 
-      // rootNode 直下および目次 <summary> 直下の独立 span/a も補完
+      // rootNode 直下および <summary>/<section>/<article> 直下の独立 span/a も補完
+      // （通常の法令本文でも <section class="Article"><span class="ArticleTitle"> 等を取りこぼさない）
       collectDirectInlineLeaves(rootNode);
-      if (initInSidebar || allBlocks.length === 0) {
-        const extraWrappers = rootNode.querySelectorAll('summary, section, article');
-        for (let i = 0; i < extraWrappers.length; i++) {
-          if (extraWrappers[i].firstElementChild) collectDirectInlineLeaves(extraWrappers[i]);
-        }
+      const extraInlines = rootNode.querySelectorAll('summary > span, summary > a, section > span, section > a, article > span, article > a');
+      for (let i = 0; i < extraInlines.length; i++) {
+        tryAddInlineLeaf(extraInlines[i]);
       }
     };
 

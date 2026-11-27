@@ -936,13 +936,17 @@ body div .egov-conjunction-or-minor,
   text-decoration-thickness: 1px !important;
 }
 
-/* 括弧書きの薄字化（dimmed-text）と接続詞が入れ子になった場合でも、接続詞の色分けを維持する */
+/* 括弧書きの薄字化（dimmed-text）と接続詞が入れ子になった場合でも、接続詞の色分けを維持する（非同期チャンクの前後入れ子双方に対応） */
 body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-and-major,
-body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-and-minor {
+body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-and-minor,
+body.egov-ext-dim-active .egov-conjunction-and-major .egov-ext-dimmed-text,
+body.egov-ext-dim-active .egov-conjunction-and-minor .egov-ext-dimmed-text {
   color: #0b57d0 !important;
 }
 body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-or-major,
-body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-or-minor {
+body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-or-minor,
+body.egov-ext-dim-active .egov-conjunction-or-major .egov-ext-dimmed-text,
+body.egov-ext-dim-active .egov-conjunction-or-minor .egov-ext-dimmed-text {
   color: #b3261e !important;
 }
 

@@ -33,21 +33,23 @@ window.egovExt = window.egovExt || {};
 
     // 残ったブロック内の「テキストそのもの」を解析していく
     const processDim = (block) => {
+      const blockText = block.textContent;
+      if (block._egov_dimDone === blockText) {
+        return;
+      }
+
       // 高速化パス: 括弧が含まれないブロックは走査をスキップする
-      if (!PAREN_CHECK_REGEX.test(block.textContent)) {
+      if (!PAREN_CHECK_REGEX.test(blockText)) {
+        block._egov_dimDone = blockText;
         return;
       }
 
       // 冪等性ガード: 既にこのブロックが薄字化処理済みの場合は二重処理をスキップ（カウント狂いや重複スパンを防止）
-      if (block.querySelector && block.querySelector('.egov-ext-bracket')) {
+      if (block.firstElementChild && block.querySelector && block.querySelector('.egov-ext-bracket')) {
+        block._egov_dimDone = blockText;
         return;
       }
 
-      if (ext.saveOriginalHTML) {
-        ext.saveOriginalHTML(block);
-      }
-      
-      const DIM_SKIP_HINT_RE = /Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
       const nodes = [];
       const collectDimNodes = (el) => {
         const children = el.childNodes;
@@ -56,22 +58,27 @@ window.egovExt = window.egovExt || {};
           if (ch.nodeType === 3) {
             if (ch.nodeValue) nodes.push(ch);
           } else if (ch.nodeType === 1) {
-            const cls = typeof ch.className === 'string' ? ch.className : '';
-            const id = ch.id || '';
-            if (cls.includes('egov-ext-dimmed-text') || cls.includes('egov-ext-bracket')) continue;
-            if ((DIM_SKIP_HINT_RE.test(cls) || id.startsWith('egov-ext-')) && ch.matches &&
-                (ch.matches(ext.EXCLUDED_SELECTORS) || ch.matches(ext.SELF_UI_SELECTOR))) {
-              continue;
-            }
             const tag = ch.tagName;
             if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
+            const cls = typeof ch.className === 'string' ? ch.className : '';
+            const id = ch.id || '';
+            if (cls) {
+              if (cls.includes('egov-ext-dimmed-text') || cls.includes('egov-ext-bracket')) continue;
+              if (ext.EXCLUDED_CLASS_RE && ext.EXCLUDED_CLASS_RE.test(cls)) continue;
+            }
+            if ((cls.includes('egov-ext-') || id.startsWith('egov-ext-')) && ch.matches && ch.matches(ext.SELF_UI_SELECTOR)) {
+              continue;
+            }
             collectDimNodes(ch);
           }
         }
       };
       collectDimNodes(block);
 
-      if (nodes.length === 0) return;
+      if (nodes.length === 0) {
+        block._egov_dimDone = blockText;
+        return;
+      }
 
       // ブロック全体のテキストノードを連結し、各テキストノードの全体インデックス範囲をマッピング
       const textParts = new Array(nodes.length);
@@ -124,6 +131,7 @@ window.egovExt = window.egovExt || {};
 
       // カッコの入れ子の深さを記録する状態
       let parenDepth = 0;
+      let saved = false;
       
       for (let ni = 0; ni < nodeRanges.length; ni++) {
         const { node, start } = nodeRanges[ni];
@@ -189,11 +197,16 @@ window.egovExt = window.egovExt || {};
         
         flushRange(text.length, parenDepth > 0);
         
-        // テキストが分割されて加工された場合のみ、元のテキストを書き換える
+        // テキストが分割されて加工された場合のみ、元のHTMLを退避してからテキストを書き換える
         if (hasSplit && node.parentNode) {
+          if (!saved && ext.saveOriginalHTML) {
+            ext.saveOriginalHTML(block);
+            saved = true;
+          }
           node.parentNode.replaceChild(frag, node);
         }
       }
+      block._egov_dimDone = blockText;
     };
 
     if (targetContainer) {

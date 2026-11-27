@@ -167,12 +167,27 @@ window.egovExt = window.egovExt || {};
    */
   ext.modifiedElements = ext.modifiedElements || new Set();
 
+  const ORIGINAL_HTML_TARGET_SELECTOR = [
+    '._div_ParagraphSentence', '.ParagraphSentence',
+    '._div_ItemSentence', '.ItemSentence',
+    '._div_SubitemSentence', '.SubitemSentence',
+    '._div_ParagraphNum', '.ParagraphNum',
+    '._div_ItemTitle', '.ItemTitle',
+    '._div_ArticleTitle', '.ArticleTitle',
+    '._div_ArticleCaption', '.ArticleCaption'
+  ].join(', ');
+
   /**
    * 対象要素の元のHTMLを保存する関数
    * @param {HTMLElement} element
    */
   ext.saveOriginalHTML = function(element) {
     if (!element) return;
+
+    // 高速パス: この要素自身が既に退避済みなら、祖先セレクタ探索を丸ごとスキップする
+    if (element._egov_originalHTML !== undefined) {
+      return;
+    }
 
     // 自作UIおよび目次（サイドバー）の要素は対象外とする
     if (element.closest && (element.closest(ext.SIDEBAR_SELECTOR) || element.closest(ext.SELF_UI_SELECTOR))) {
@@ -181,22 +196,15 @@ window.egovExt = window.egovExt || {};
 
     // 親子要素の二重管理・復元競合（親による子の復元上書き）を防ぐため、
     // 互いに包含関係を持たない末端の行・文ブロックコンテナを特定して退避する
-    const targetSelector = [
-      '._div_ParagraphSentence', '.ParagraphSentence',
-      '._div_ItemSentence', '.ItemSentence',
-      '._div_SubitemSentence', '.SubitemSentence',
-      '._div_ParagraphNum', '.ParagraphNum',
-      '._div_ItemTitle', '.ItemTitle',
-      '._div_ArticleTitle', '.ArticleTitle',
-      '._div_ArticleCaption', '.ArticleCaption'
-    ].join(', ');
-
-    const target = element.closest ? element.closest(targetSelector) : null;
+    const target = element.closest ? element.closest(ORIGINAL_HTML_TARGET_SELECTOR) : null;
     const actualElement = target || element;
 
     if (actualElement._egov_originalHTML === undefined) {
-      // 自作UI（被引用ボタン等）が既に挿入されている場合は、クローンから自作UIを除去して純粋な元HTMLを退避する
-      if (actualElement.querySelector && actualElement.querySelector(ext.SELF_UI_SELECTOR)) {
+      // innerHTML は1回だけ読み取り、'egov-ext-' を含む場合のみ自作UI除去のためのクローンを行う
+      // （SELF_UI_SELECTOR はすべて .egov-ext-* / #egov-ext-* のため、含まなければ querySelector は不要）
+      const rawHTML = actualElement.innerHTML;
+      if (actualElement.firstElementChild && rawHTML.indexOf('egov-ext-') !== -1 &&
+          actualElement.querySelector && actualElement.querySelector(ext.SELF_UI_SELECTOR)) {
         const clone = actualElement.cloneNode(true);
         const selfUIs = clone.querySelectorAll(ext.SELF_UI_SELECTOR);
         for (let i = 0; i < selfUIs.length; i++) {
@@ -204,7 +212,7 @@ window.egovExt = window.egovExt || {};
         }
         actualElement._egov_originalHTML = clone.innerHTML;
       } else {
-        actualElement._egov_originalHTML = actualElement.innerHTML;
+        actualElement._egov_originalHTML = rawHTML;
       }
       ext.modifiedElements.add(actualElement);
     }
@@ -218,12 +226,16 @@ window.egovExt = window.egovExt || {};
     if (ext.modifiedElements) {
       ext.modifiedElements.forEach(element => {
         if (element.isConnected && element._egov_originalHTML !== undefined) {
-          if (element.innerHTML !== element._egov_originalHTML) {
-            element.innerHTML = element._egov_originalHTML;
-          }
+          element.innerHTML = element._egov_originalHTML;
         }
         delete element._egov_originalHTML;
         delete element._egov_horizDone;
+        delete element._egov_itemDone;
+        delete element._egov_paraDone;
+        delete element._egov_dimDone;
+        delete element._egov_conjDone;
+        delete element._egov_defGen;
+        delete element._egov_defText;
       });
       ext.modifiedElements.clear();
     }
@@ -423,19 +435,46 @@ window.egovExt = window.egovExt || {};
   const SKIP_SELECTOR = ext.SIDEBAR_SELECTOR + ', ' + ext.EXCLUDED_SELECTORS + ', ' + ext.SELF_UI_SELECTOR;
 
   /**
-   * 同一ターン（handleDynamicContent の1パス）内で collectLeafBlocks の結果を共有する短期キャッシュ。
-   * horizontal / dim / conjunction / definition が連続して同じコンテナを走査する際の5重クエリを防ぐ。
+   * EXCLUDED_SELECTORS の全 [class*="..."] 条件と厳密に等価な高速正規表現。
+   * 38連セレクタの el.matches() を避けるため collectLeafBlocks / dim / conjunction で共有する。
+   */
+  ext.EXCLUDED_CLASS_RE = /ArticleCaption|PartTitle|ChapterTitle|SectionTitle|SubsectionTitle|DivisionTitle|SupplProvisionLabel|revisionamendinglawtitle|timebar|openingtocitems|lawdetaillawtitle|title-law|lawtitle|LawTitle|law-title|Law-Title|appid|ItemTitle|itemtitle|ParagraphNum|paragraphtitle/;
+
+  /**
+   * 同一ターン（handleDynamicContent / MutationObserver の1パス）内で collectLeafBlocks の結果を共有する短期キャッシュ。
+   * horizontal / dim / conjunction / definition が連続して同じコンテナを走査する際の多重クエリを防ぐ。
    */
   let leafBlocksCacheContainer = null;
   let leafBlocksCacheResult = null;
+  let selfLeafBlocksCacheContainer = null;
+  let selfLeafBlocksCacheResult = null;
   let leafBlocksCacheClearScheduled = false;
 
   ext.invalidateLeafBlocksCache = function() {
     leafBlocksCacheContainer = null;
     leafBlocksCacheResult = null;
+    selfLeafBlocksCacheContainer = null;
+    selfLeafBlocksCacheResult = null;
   };
 
-  const SKIP_CLASS_HINT_RE = /sidebar|\btoc\b|Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
+  function scheduleLeafBlocksCacheClear() {
+    if (leafBlocksCacheClearScheduled) return;
+    leafBlocksCacheClearScheduled = true;
+    const clear = () => {
+      leafBlocksCacheClearScheduled = false;
+      leafBlocksCacheContainer = null;
+      leafBlocksCacheResult = null;
+      selfLeafBlocksCacheContainer = null;
+      selfLeafBlocksCacheResult = null;
+    };
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(clear);
+    } else {
+      Promise.resolve().then(clear);
+    }
+  }
+
+  const SIDEBAR_OR_SELF_CLASS_HINT_RE = /sidebar|\btoc\b|egov-ext-/;
 
   ext.collectLeafBlocks = function(container, selfCandidate = null) {
     if (!container) return [];
@@ -454,6 +493,21 @@ window.egovExt = window.egovExt || {};
       }
     }
 
+    // 単一ノード同期走査（selfCandidate === container）の同一ターンキャッシュ
+    if (selfCandidate && selfCandidate === container &&
+        selfLeafBlocksCacheContainer === container && selfLeafBlocksCacheResult) {
+      let allConnected = true;
+      for (let i = 0; i < selfLeafBlocksCacheResult.length; i++) {
+        if (!selfLeafBlocksCacheResult[i].isConnected) {
+          allConnected = false;
+          break;
+        }
+      }
+      if (allConnected) {
+        return selfLeafBlocksCacheResult.slice();
+      }
+    }
+
     const found = ext.deepQuerySelectorAll(container, ext.BLOCK_SELECTOR);
     const titlebar = document.getElementById('titlebar');
     const hasShadows = Boolean(ext.hasShadowRoots);
@@ -467,7 +521,9 @@ window.egovExt = window.egovExt || {};
         return Boolean(el.matches && el.matches(SKIP_SELECTOR));
       }
       const cls = typeof el.className === 'string' ? el.className : '';
-      if (!cls || !SKIP_CLASS_HINT_RE.test(cls)) return false;
+      if (!cls) return false;
+      if (ext.EXCLUDED_CLASS_RE.test(cls)) return true;
+      if (!SIDEBAR_OR_SELF_CLASS_HINT_RE.test(cls)) return false;
       return Boolean(el.matches && el.matches(SKIP_SELECTOR));
     };
 
@@ -522,30 +578,48 @@ window.egovExt = window.egovExt || {};
     if (!selfCandidate) {
       leafBlocksCacheContainer = container;
       leafBlocksCacheResult = results;
-      if (!leafBlocksCacheClearScheduled) {
-        leafBlocksCacheClearScheduled = true;
-        const clear = () => {
-          leafBlocksCacheClearScheduled = false;
-          leafBlocksCacheContainer = null;
-          leafBlocksCacheResult = null;
-        };
-        if (typeof queueMicrotask === 'function') {
-          queueMicrotask(clear);
-        } else {
-          Promise.resolve().then(clear);
-        }
-      }
+      scheduleLeafBlocksCacheClear();
+    } else if (selfCandidate === container) {
+      selfLeafBlocksCacheContainer = container;
+      selfLeafBlocksCacheResult = results;
+      scheduleLeafBlocksCacheClear();
     }
 
     return results;
   };
 
   /**
-   * 非同期チャンク実行時の1フレームあたりの最大実行時間予算（ミリ秒）。
-   * Long Task の境界（50ms）より十分小さい値とし、UIの応答性を保ちつつスループットを高める。
+   * 非同期チャンク実行時の1チャンクあたりの最大実行時間予算（ミリ秒）。
+   * 60fps（16.6ms）フレーム内でスタイル再計算・描画の余白を残すため 10ms に抑える。
    * @type {number}
    */
-  const CHUNK_TIME_BUDGET_MS = 16;
+  const CHUNK_TIME_BUDGET_MS = 10;
+
+  /**
+   * 同一イベントループターン内で複数タスクが同時起動された場合に共有する合計実行予算（ミリ秒）。
+   * horizontal / dim / conjunction / backref が同時に開始されても 5×16ms の同期フリーズを起こさない。
+   * @type {number}
+   */
+  const SHARED_TURN_BUDGET_MS = 14;
+  let sharedTurnDeadline = 0;
+  let sharedTurnResetQueued = false;
+
+  function acquireSharedTurnDeadline(getNow) {
+    if (!sharedTurnResetQueued) {
+      sharedTurnResetQueued = true;
+      sharedTurnDeadline = getNow() + SHARED_TURN_BUDGET_MS;
+      const reset = () => {
+        sharedTurnResetQueued = false;
+        sharedTurnDeadline = 0;
+      };
+      if (typeof queueMicrotask === 'function') {
+        queueMicrotask(reset);
+      } else {
+        Promise.resolve().then(reset);
+      }
+    }
+    return sharedTurnDeadline;
+  }
 
   /**
    * 要素配列を指定サイズのチャンクに分割し、非同期かつ非ブロッキングで処理を実行する
@@ -554,11 +628,13 @@ window.egovExt = window.egovExt || {};
    * @param {Function} processFunc - 各要素に適用する個別処理関数
    * @param {number} chunkSize - 1チャンク内の処理要素数
    * @param {Function|null} onComplete - 完了時のコールバック
+   * @param {{readOnly?: boolean}|null} [options=null] - readOnly=true のとき MutationObserver の着脱を省略
    * @returns {Object} キャンセル検知用の状態オブジェクト
    */
-  ext.runTaskInChunks = function(taskName, items, processFunc, chunkSize = 150, onComplete = null) {
+  ext.runTaskInChunks = function(taskName, items, processFunc, chunkSize = 150, onComplete = null, options = null) {
     ext.cancelTask(taskName);
 
+    const readOnly = Boolean(options && options.readOnly);
     const state = { cancelled: false };
     // 終わった（または取り消された）ことを待てるようにする（ext.waitForTasks）
     state.done = new Promise(resolve => { state.resolveDone = resolve; });
@@ -567,6 +643,21 @@ window.egovExt = window.egovExt || {};
     const getNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
     let index = 0;
+    function scheduleNextChunk() {
+      const scheduleNext = () => runNextChunk(false);
+      if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
+        try {
+          window.scheduler.yield().then(scheduleNext, () => setTimeout(scheduleNext, 0));
+        } catch (e) {
+          setTimeout(scheduleNext, 0);
+        }
+      } else if (window.requestIdleCallback) {
+        window.requestIdleCallback(scheduleNext, { timeout: 50 });
+      } else {
+        setTimeout(scheduleNext, 0);
+      }
+    }
+
     function runNextChunk(isFirst = false) {
       if (state.cancelled) {
         state.resolveDone();
@@ -574,17 +665,24 @@ window.egovExt = window.egovExt || {};
         return;
       }
 
-      // 自らのDOM変更によるMutationObserverの無限ループを防ぐため、チャンク処理中のみ一時的に監視を解除
-      const wasObserving = ext.globalDOMObserver !== null && ext.globalDOMObserver !== undefined;
+      const enforceBudgetInFirstChunk = items.length > chunkSize;
+      const now = getNow();
+      const turnDeadline = acquireSharedTurnDeadline(getNow);
+      const deadline = Math.min(now + CHUNK_TIME_BUDGET_MS, turnDeadline);
+
+      // 大規模配列の初回起動時、すでに同ターン内で他タスクが予算を使い切っていれば即座に譲る
+      if (isFirst && enforceBudgetInFirstChunk && now >= deadline) {
+        scheduleNextChunk();
+        return;
+      }
+
+      // 自らのDOM変更によるMutationObserverの無限ループを防ぐため、書き込みチャンク中のみ一時的に監視を解除
+      const wasObserving = !readOnly && ext.globalDOMObserver !== null && ext.globalDOMObserver !== undefined;
       if (wasObserving) {
         ext.globalDOMObserver.disconnect();
       }
 
       try {
-        // 1フレーム内の実行時間予算（CHUNK_TIME_BUDGET_MS）以内でチャンク処理を進め、
-        // 大量ノード時でも 50ms 超の Long Task で入力や描画を止めない。
-        const deadline = getNow() + CHUNK_TIME_BUDGET_MS;
-        const enforceBudgetInFirstChunk = items.length > chunkSize;
         do {
           const end = Math.min(index + chunkSize, items.length);
           let i = index;
@@ -616,19 +714,7 @@ window.egovExt = window.egovExt || {};
       }
 
       if (index < items.length) {
-        const scheduleNext = () => runNextChunk(false);
-        if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
-          try {
-            window.scheduler.yield().then(scheduleNext, () => setTimeout(scheduleNext, 0));
-          } catch (e) {
-            setTimeout(scheduleNext, 0);
-          }
-        } else if (window.requestIdleCallback) {
-          // scheduler.yield 非対応環境では最大50ms以内に進行させる
-          window.requestIdleCallback(scheduleNext, { timeout: 50 });
-        } else {
-          setTimeout(scheduleNext, 0);
-        }
+        scheduleNextChunk();
       } else {
         if (ext.activeTasks[taskName] === state) {
           ext.activeTasks[taskName] = null;
@@ -676,11 +762,11 @@ window.egovExt = window.egovExt || {};
     }
   };
 
-  ext.runTaskInChunksPromise = function(taskName, items, processFunc, chunkSize = 150) {
+  ext.runTaskInChunksPromise = function(taskName, items, processFunc, chunkSize = 150, options = null) {
     return new Promise((resolve) => {
       ext.runTaskInChunks(taskName, items, processFunc, chunkSize, (state) => {
         resolve(state);
-      });
+      }, options);
     });
   };
 
@@ -1108,7 +1194,8 @@ window.egovExt = window.egovExt || {};
    * @returns {Element|null}
    */
   ext.getLawScrollContainer = function() {
-    const probe = document.querySelector('[id^="Mp-"], [id*="-Sp-"], .provisiontext, .LawBody') ||
+    const probe = document.getElementById('MainProvision') ||
+                  document.querySelector('.LawBody, .provisiontext, [id^="Mp-"], [id*="-Sp-"]') ||
                   (ext.getLawContainer ? ext.getLawContainer() : null);
     return probe && probe !== document.body ? ext.getScrollContainer(probe) : null;
   };
@@ -1131,6 +1218,8 @@ window.egovExt = window.egovExt || {};
    * @param {Element} [scroller] - スクロール枠（省略時は本文から求める）
    * @returns {number}
    */
+  let lastHeaderOffsetStr = null;
+
   ext.updateHeaderOffset = function(scroller) {
     if (typeof document === 'undefined') return 72;
     const sc = scroller || ext.getLawScrollContainer();
@@ -1148,8 +1237,11 @@ window.egovExt = window.egovExt || {};
       }
       offset = Math.max(72, headerHeight + 20);
     }
-    if (document.documentElement && document.documentElement.style) {
-      document.documentElement.style.setProperty('--egov-header-offset', `${offset}px`);
+    const valStr = `${offset}px`;
+    if (document.documentElement && document.documentElement.style &&
+        (lastHeaderOffsetStr !== valStr || document.documentElement.style.getPropertyValue('--egov-header-offset') !== valStr)) {
+      lastHeaderOffsetStr = valStr;
+      document.documentElement.style.setProperty('--egov-header-offset', valStr);
     }
     return offset;
   };
@@ -1230,36 +1322,49 @@ window.egovExt = window.egovExt || {};
   let resolveObserver = null;
   let resolveObservedRoot = null;
   let resolveHadMutation = false;
+  let resolveObserverActive = false;
 
   function ensureResolveObserver() {
     if (typeof MutationObserver !== 'function' || typeof document === 'undefined') return;
     const root = document.documentElement || document.body;
     if (!root) return;
-    if (resolveObserver && resolveObservedRoot === root) return;
+    if (resolveObserverActive && resolveObserver && resolveObservedRoot === root) return;
     if (resolveObserver) {
       try { resolveObserver.disconnect(); } catch (e) {}
     }
     resolveObservedRoot = root;
     resolveHadMutation = false;
     try {
-      resolveObserver = new MutationObserver(() => {
-        resolveHadMutation = true;
-      });
+      if (!resolveObserver) {
+        resolveObserver = new MutationObserver(() => {
+          resolveHadMutation = true;
+        });
+      }
       resolveObserver.observe(root, {
         childList: true,
         subtree: true,
         attributes: true,
         attributeFilter: ['id', 'name']
       });
+      resolveObserverActive = true;
     } catch (e) {
       resolveObserver = null;
+      resolveObserverActive = false;
     }
+  }
+
+  function disconnectResolveObserver() {
+    if (resolveObserver && resolveObserverActive) {
+      try { resolveObserver.disconnect(); } catch (e) {}
+    }
+    resolveObserverActive = false;
+    resolveHadMutation = false;
   }
 
   function consumeResolveMutations() {
     let changed = resolveHadMutation;
     resolveHadMutation = false;
-    if (resolveObserver && typeof resolveObserver.takeRecords === 'function') {
+    if (resolveObserver && resolveObserverActive && typeof resolveObserver.takeRecords === 'function') {
       try {
         const recs = resolveObserver.takeRecords();
         if (recs && recs.length > 0) changed = true;
@@ -1327,6 +1432,8 @@ window.egovExt = window.egovExt || {};
   function scheduleStateReset(state) {
     if (!state.autoExpire || state.resetQueued) return;
     state.resetQueued = true;
+    // キャッシュが生存する同一ターン中だけ軽量に監視し、マイクロタスク終了時に切断して常時監視負荷をゼロにする
+    ensureResolveObserver();
     const clear = () => {
       state.resetQueued = false;
       state.prefixCache.clear();
@@ -1335,6 +1442,7 @@ window.egovExt = window.egovExt || {};
       state.nameCache = null;
       state.shadowCache = null;
       state.rebuiltPrefixes.clear();
+      disconnectResolveObserver();
     };
     if (typeof queueMicrotask === 'function') {
       queueMicrotask(clear);
@@ -1391,8 +1499,7 @@ window.egovExt = window.egovExt || {};
     if (!targetId) return null;
 
     if (state.autoExpire) {
-      ensureResolveObserver();
-      if (consumeResolveMutations()) {
+      if (state.resetQueued && consumeResolveMutations()) {
         state.prefixCache.clear();
         state.allIdElements = null;
         state.allIdDoc = null;

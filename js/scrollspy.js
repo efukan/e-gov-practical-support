@@ -19,12 +19,25 @@ window.egovExt = window.egovExt || {};
    */
   ext.scrollSpyRafId = null;
 
+  /** 目次自動スクロールのデバウンス用タイマーID */
+  let tocScrollTimer = null;
+  /** スクロール静止待ちのために監視中のスクロール対象とリスナー */
+  let scrollDeferTarget = null;
+  let scrollDeferListener = null;
+  /** 現在監視中のコンテナ・目次キャッシュ（同一構造時の無駄な再構築を防止） */
+  let observedMainContent = null;
+  let observedSidebar = null;
+  let observedTocCount = -1;
+  let observedFirstLink = null;
+  let observedLastLink = null;
+  /** 前回ハイライトしていた目次リンクと親要素（全DOM querySelectorAll を廃止して O(1) 切替） */
+  let prevActiveLink = null;
+  let prevActiveParent = null;
+
   /**
-   * ScrollSpyのセットアップを行う関数。
-   * 本文のスクロール位置に応じて、目次（サイドバー）の対応要素を自動ハイライトおよび追従スクロールさせます。
+   * ScrollSpy の監視・タイマー・キャッシュ状態を安全に解除する関数
    */
-  ext.setupScrollSpy = function() {
-    // すでに監視中なら一旦解除する（二重登録防止）
+  ext.teardownScrollSpy = function() {
     if (ext.scrollSpyObserver) {
       ext.scrollSpyObserver.disconnect();
       ext.scrollSpyObserver = null;
@@ -33,21 +46,76 @@ window.egovExt = window.egovExt || {};
       (typeof cancelAnimationFrame !== 'undefined' ? cancelAnimationFrame : clearTimeout)(ext.scrollSpyRafId);
       ext.scrollSpyRafId = null;
     }
+    if (tocScrollTimer !== null) {
+      clearTimeout(tocScrollTimer);
+      tocScrollTimer = null;
+    }
+    if (scrollDeferTarget && scrollDeferListener) {
+      scrollDeferTarget.removeEventListener('scroll', scrollDeferListener, true);
+      scrollDeferTarget = null;
+      scrollDeferListener = null;
+    }
+    observedMainContent = null;
+    observedSidebar = null;
+    observedTocCount = -1;
+    observedFirstLink = null;
+    observedLastLink = null;
+    prevActiveLink = null;
+    prevActiveParent = null;
+  };
 
+  /**
+   * ScrollSpyのセットアップを行う関数。
+   * 本文のスクロール位置に応じて、目次（サイドバー）の対応要素を自動ハイライトおよび追従スクロールさせます。
+   */
+  ext.setupScrollSpy = function() {
     // 条文の本文エリアと目次エリアを取得
     const mainContent = document.querySelector('.main-content, .provisiontext') || ext.deepQuerySelectorAll(document.body, '.main-content, .provisiontext')[0];
     const sidebar = ext.deepQuerySelectorAll(document.body, ext.SIDEBAR_SELECTOR)[0];
-    if (!mainContent || !sidebar) return;
+    if (!mainContent || !sidebar) {
+      ext.teardownScrollSpy();
+      return;
+    }
+
+    // すでに同一の本文・目次構造を監視中であれば、数千要素の Observer 再構築を丸ごとスキップする
+    if (ext.scrollSpyObserver && observedMainContent === mainContent && observedSidebar === sidebar &&
+        mainContent.isConnected && sidebar.isConnected) {
+      const currentAnchors = !ext.hasShadowRoots
+        ? sidebar.getElementsByTagName('a')
+        : ext.deepQuerySelectorAll(sidebar, 'a');
+      if (currentAnchors.length === observedTocCount &&
+          (observedTocCount === 0 || (currentAnchors[0] === observedFirstLink && currentAnchors[observedTocCount - 1] === observedLastLink))) {
+        return;
+      }
+    }
+
+    // すでに監視中なら一旦解除する（二重登録防止）
+    ext.teardownScrollSpy();
 
     // 目次の中にあるリンクを全て取得して、目印（id）ごとに整理する
-    const tocLinks = Array.from(ext.deepQuerySelectorAll(sidebar, 'a')).filter(a => a.getAttribute('href') && a.getAttribute('href').startsWith('#'));
+    const allSidebarAnchors = !ext.hasShadowRoots
+      ? sidebar.getElementsByTagName('a')
+      : ext.deepQuerySelectorAll(sidebar, 'a');
     const tocMap = new Map();
-    tocLinks.forEach(link => {
-      const id = link.getAttribute('href').substring(1);
-      tocMap.set(id, link);
-    });
+    for (let i = 0; i < allSidebarAnchors.length; i++) {
+      const link = allSidebarAnchors[i];
+      const href = link.getAttribute('href');
+      if (href && href.startsWith('#')) {
+        tocMap.set(href.substring(1), link);
+      }
+    }
 
     if (tocMap.size === 0) return;
+
+    observedMainContent = mainContent;
+    observedSidebar = sidebar;
+    observedTocCount = allSidebarAnchors.length;
+    observedFirstLink = allSidebarAnchors[0] || null;
+    observedLastLink = allSidebarAnchors[allSidebarAnchors.length - 1] || null;
+
+    // 以前のハイライトが残っていればサイドバー内だけから取り除く
+    sidebar.querySelectorAll('.active-spy').forEach(el => el.classList.remove('active-spy'));
+    sidebar.querySelectorAll('.active-spy-parent').forEach(el => el.classList.remove('active-spy-parent'));
 
     // 目次再生成による再登録時、マウスが目次上にある場合は自動スクロールをサスペンドする
     if (sidebar.matches(':hover')) {
@@ -93,6 +161,38 @@ window.egovExt = window.egovExt || {};
       ? requestAnimationFrame
       : (fn) => setTimeout(fn, 0);
 
+    // 本文スクロール中は目次の scrollIntoView 発火を先送りし、スクロール静止後にまとめて追従させる。
+    // （スクロール中に scrollIntoView を呼ぶと、content-visibility: auto 適用中の巨大法令全体へ
+    //   1回70ms超の同期レイアウト再計算が波及するため）
+    const scheduleTocAutoScroll = (activeLink) => {
+      if (ext.isTOCInteracting || !activeLink) return;
+      if (tocScrollTimer !== null) clearTimeout(tocScrollTimer);
+      tocScrollTimer = setTimeout(() => {
+        tocScrollTimer = null;
+        if (ext.isTOCInteracting || prevActiveLink !== activeLink || !activeLink.isConnected) return;
+        const sbRect = sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
+        const linkRect = activeLink.getBoundingClientRect ? activeLink.getBoundingClientRect() : null;
+        if (sbRect && linkRect && sbRect.height > 0 && linkRect.height > 0 &&
+            linkRect.top >= sbRect.top && linkRect.bottom <= sbRect.bottom) {
+          return;
+        }
+        activeLink.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 180);
+    };
+
+    // capture: true で document に1回だけパッシブ登録することで、
+    // section#revision 等の内側スクロール枠の scroll も getLawScrollContainer()（同期レイアウト）なしで確実に捕捉する
+    scrollDeferTarget = document;
+    scrollDeferListener = (e) => {
+      if (tocScrollTimer === null || !prevActiveLink) return;
+      const target = e && e.target;
+      if (target && target.nodeType === 1 && (target === sidebar || (sidebar.contains && sidebar.contains(target)))) {
+        return;
+      }
+      scheduleTocAutoScroll(prevActiveLink);
+    };
+    document.addEventListener('scroll', scrollDeferListener, { capture: true, passive: true });
+
     /**
      * ID名から目次要素の階層レベル（深さ優先度）を取得する内部関数
      * @param {string} id - HTML要素のID
@@ -115,67 +215,77 @@ window.egovExt = window.egovExt || {};
       ext.scrollSpyRafId = null;
       if (!ext.settings.global || !ext.settings.scrollspy || activeElements.size === 0) return;
 
-      // 1. 読み取りフェーズ: 各要素のRectを測定して優先度を判定（DOMへの書き込みを行わない）
-      let bestTarget = null;
+      // 1. 最深階層レベルだけを先に選別する（DOM読み取り・強制レイアウトなし）。
+      //    最高レベルの候補が1件だけなら getBoundingClientRect() を一度も呼ばずに確定できる。
       let bestLevel = -1;
-      let bestVisibleHeight = -1;
-      let bestTop = Infinity;
-
-      const zoneTop = window.innerHeight * 0.1;
-      const zoneBottom = window.innerHeight * 0.5;
+      const bestCandidates = [];
 
       activeElements.forEach(el => {
         const id = el.id || el.name;
-        if (id && tocMap.has(id)) {
-          const level = getLevel(id);
-          const rect = el.getBoundingClientRect();
-          
-          const top = Math.max(rect.top, zoneTop);
-          const bottom = Math.min(rect.bottom, zoneBottom);
-          const visibleHeight = Math.max(0, bottom - top);
-          
-          if (level > bestLevel) {
-            bestLevel = level;
-            bestTarget = el;
-            bestVisibleHeight = visibleHeight;
-            bestTop = rect.top;
-          } 
-          else if (level === bestLevel) {
-            if (visibleHeight > bestVisibleHeight) {
-              bestTarget = el;
-              bestVisibleHeight = visibleHeight;
-              bestTop = rect.top;
-            } 
-            else if (visibleHeight === bestVisibleHeight) {
-              if (rect.top < bestTop) {
-                bestTarget = el;
-                bestTop = rect.top;
-              }
-            }
-          }
+        if (!id || !tocMap.has(id)) return;
+        const level = getLevel(id);
+        if (level > bestLevel) {
+          bestLevel = level;
+          bestCandidates.length = 0;
+          bestCandidates.push(el);
+        } else if (level === bestLevel) {
+          bestCandidates.push(el);
         }
       });
 
-      if (!bestTarget) return;
+      if (bestCandidates.length === 0) return;
+
+      let bestTarget = bestCandidates[0];
+      if (bestCandidates.length > 1) {
+        // 同階層の複数要素が同時にビューポート帯域にある場合のみ Rect を比較する
+        let bestVisibleHeight = -1;
+        let bestTop = Infinity;
+        const zoneTop = window.innerHeight * 0.1;
+        const zoneBottom = window.innerHeight * 0.5;
+
+        for (let i = 0; i < bestCandidates.length; i++) {
+          const el = bestCandidates[i];
+          const rect = el.getBoundingClientRect();
+          const top = Math.max(rect.top, zoneTop);
+          const bottom = Math.min(rect.bottom, zoneBottom);
+          const visibleHeight = Math.max(0, bottom - top);
+
+          if (visibleHeight > bestVisibleHeight ||
+              (visibleHeight === bestVisibleHeight && rect.top < bestTop)) {
+            bestTarget = el;
+            bestVisibleHeight = visibleHeight;
+            bestTop = rect.top;
+          }
+        }
+      }
 
       const id = bestTarget.id || bestTarget.name;
       // 前回のターゲットと同一の場合はDOM書き換えも自動スクロールもスキップ（Layout Thrashing防止）
       if (id === currentSpyId) return;
       currentSpyId = id;
 
-      // 2. 書き込みフェーズ: クラス付け替えと目次追従スクロールを一括実行
-      document.querySelectorAll('.active-spy').forEach(el => el.classList.remove('active-spy'));
-      document.querySelectorAll('.active-spy-parent').forEach(el => el.classList.remove('active-spy-parent'));
-      
+      // 2. 書き込みフェーズ: 前回要素のキャッシュ参照を使って O(1) でクラスを付け替える
+      if (prevActiveLink) {
+        prevActiveLink.classList.remove('active-spy');
+        prevActiveLink = null;
+      }
+      if (prevActiveParent) {
+        prevActiveParent.classList.remove('active-spy-parent');
+        prevActiveParent = null;
+      }
+
       const activeLink = tocMap.get(id);
       if (activeLink) {
         activeLink.classList.add('active-spy');
+        prevActiveLink = activeLink;
         const parent = ext.deepClosest(activeLink, '.tocitem');
-        if (parent) parent.classList.add('active-spy-parent');
-        
-        if (!ext.isTOCInteracting) {
-          activeLink.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (parent) {
+          parent.classList.add('active-spy-parent');
+          prevActiveParent = parent;
         }
+
+        // 本文スクロール静止後に目次を追従させる（スクロール中の同期レイアウト波及を根絶）
+        scheduleTocAutoScroll(activeLink);
       }
     };
 

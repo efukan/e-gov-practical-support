@@ -107,12 +107,13 @@ window.egovExt = window.egovExt || {};
   }
 
   function appendBackrefEntriesFromLinks(links, index, resolveTarget, opts) {
-    const { currentPath, checkTip, checkSidebar } = opts;
+    const { currentPath, checkTip, checkSidebar, labelCache } = opts;
     for (let i = 0; i < links.length; i++) {
       const a = links[i];
       const href = a.getAttribute('href') || '';
+      if (href.indexOf('#') === -1) continue;
       let targetId = '';
-      if (href.startsWith('#')) {
+      if (href.charCodeAt(0) === 35 /* '#' */) {
         targetId = href.slice(1);
       } else if (a.hash && a.pathname.replace(/\/$/, '') === currentPath) {
         targetId = a.hash.slice(1);
@@ -128,7 +129,17 @@ window.egovExt = window.egovExt || {};
       if (!sourceEl || sourceEl === targetEl) continue;
       if (sourceEl.contains(targetEl) || targetEl.contains(sourceEl)) continue;
 
-      const label = numberLabelOf(targetEl);
+      let label;
+      if (labelCache) {
+        if (labelCache.has(targetEl)) {
+          label = labelCache.get(targetEl);
+        } else {
+          label = numberLabelOf(targetEl);
+          labelCache.set(targetEl, label);
+        }
+      } else {
+        label = numberLabelOf(targetEl);
+      }
       if (!label) continue;
       let entries = index.get(label);
       if (!entries) {
@@ -156,7 +167,8 @@ window.egovExt = window.egovExt || {};
     appendBackrefEntriesFromLinks(links, index, resolveTarget, {
       currentPath: window.location.pathname.replace(/\/$/, ''),
       checkTip,
-      checkSidebar
+      checkSidebar,
+      labelCache: new Map()
     });
     return index;
   };
@@ -391,24 +403,37 @@ window.egovExt = window.egovExt || {};
    * 同じ法令で、付けた印がまだ本文に残っていれば何もしない（e-Gov の描き直しで消えたら付け直す）
    * @param {boolean} [force=false] - true なら付け直す
    */
+  let backrefBtnTemplate = null;
+  function createBackrefButton(count) {
+    if (!backrefBtnTemplate) {
+      const tpl = document.createElement('button');
+      tpl.type = 'button';
+      tpl.className = BUTTON_CLASS;
+      const icon = document.createElement('span');
+      icon.className = 'egov-ext-backref-icon';
+      icon.textContent = '↩';
+      tpl.appendChild(icon);
+      tpl.appendChild(document.createTextNode(''));
+      backrefBtnTemplate = tpl;
+    }
+    const btn = backrefBtnTemplate.cloneNode(true);
+    btn.setAttribute('aria-label', `この法令の中で、ここを参照している箇所 ${count}件`);
+    btn.lastChild.nodeValue = String(count);
+    return btn;
+  }
+
   function applyBackrefButtons(container, index) {
     // 印の付け外しで MutationObserver が本文の描き直しと取り違えないよう、その間は監視を止める
     const wasObserving = !!ext.globalDOMObserver;
     if (wasObserving) ext.globalDOMObserver.disconnect();
     try {
-      (ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(container, '.' + BUTTON_CLASS) : container.querySelectorAll('.' + BUTTON_CLASS))
-        .forEach(btn => btn.remove());
+      const existingBtns = ext.deepQuerySelectorAll
+        ? ext.deepQuerySelectorAll(container, '.' + BUTTON_CLASS)
+        : container.querySelectorAll('.' + BUTTON_CLASS);
+      for (let i = 0; i < existingBtns.length; i++) existingBtns[i].remove();
       index.forEach((entries, label) => {
         if (!label.isConnected || !label.parentNode) return;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = BUTTON_CLASS;
-        btn.setAttribute('aria-label', `この法令の中で、ここを参照している箇所 ${entries.length}件`);
-        const icon = document.createElement('span');
-        icon.className = 'egov-ext-backref-icon';
-        icon.textContent = '↩';
-        btn.appendChild(icon);
-        btn.appendChild(document.createTextNode(String(entries.length)));
+        const btn = createBackrefButton(entries.length);
         entriesByButton.set(btn, entries);
         label.parentNode.insertBefore(btn, label.nextSibling);
       });
@@ -452,7 +477,8 @@ window.egovExt = window.egovExt || {};
       const opts = {
         currentPath: window.location.pathname.replace(/\/$/, ''),
         checkTip,
-        checkSidebar
+        checkSidebar,
+        labelCache: new Map()
       };
       const linkSlices = [];
       const SLICE_SIZE = 50;
@@ -472,7 +498,7 @@ window.egovExt = window.egovExt || {};
         applyBackrefButtons(container, index);
         builtForLawId = lawId;
         builtLinkCount = container.getElementsByTagName('a').length;
-      });
+      }, { readOnly: true });
       return;
     }
 

@@ -71,7 +71,6 @@
   transition: opacity .14s ease,
               transform .18s cubic-bezier(.22, 1, .36, 1),
               visibility .18s;
-  will-change: transform, opacity;
   pointer-events: none;
 }
 
@@ -87,6 +86,7 @@
   opacity: 1 !important;
   visibility: visible !important;
   transform: translateY(0) scale(1) !important;
+  will-change: transform, opacity;
   /* 表示中は中身をスクロール・クリックできるようにする */
   pointer-events: auto !important;
 }
@@ -280,9 +280,7 @@
 
 /* ツールチップ・プレビュー内では条文見出し横の「引用」ボタンを非表示にする */
 .egov-ext-tip .egov-ext-citation-btn,
-.egov-ext-tip [class*="citation-btn"],
-.egov-ext-preview-container .egov-ext-citation-btn,
-.egov-ext-preview-container [class*="citation-btn"] {
+.egov-ext-preview-container .egov-ext-citation-btn {
   display: none !important;
   pointer-events: none !important;
   visibility: hidden !important;
@@ -373,9 +371,7 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
 .egov-ext-jump-container {
   display: flex !important;
   align-items: center !important;
-  background: rgba(255, 255, 255, 0.9) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(255, 255, 255, 0.96) !important;
   border: 1px solid #1042a4 !important; /* 細くスタイリッシュな青枠 */
   border-radius: 16px !important; /* 角丸を少し小さく */
   padding: 2px 8px !important; /* 上下の余白を減らして高さを抑える */
@@ -460,9 +456,7 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
      枠は少し濃いめの灰色にする。中のボタンは20pxにして、枠との間を上下左右とも3pxにそろえる */
   border: 1px solid #bdc1c6 !important;
   border-radius: 16px !important;
-  background: rgba(255, 255, 255, 0.9) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(255, 255, 255, 0.96) !important;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06) !important;
   pointer-events: auto !important;
   box-sizing: border-box !important;
@@ -566,9 +560,7 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
   padding: 0 10px 0 6px !important;
   border: 1px solid #b0402c !important;
   border-radius: 14px !important;
-  background: rgba(253, 249, 242, 0.94) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(253, 249, 242, 0.97) !important;
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1) !important;
   color: #b0402c !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif !important;
@@ -635,9 +627,7 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
   padding: 0 !important;
   border: 1px solid #1042a4 !important;
   border-radius: 50% !important;
-  background: rgba(255, 255, 255, 0.9) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(255, 255, 255, 0.96) !important;
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1) !important;
   color: #1042a4 !important;
   cursor: pointer !important;
@@ -677,9 +667,7 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
   margin: 0 !important;
   border: 1px solid #1042a4 !important;
   border-radius: 16px !important;
-  background: rgba(255, 255, 255, 0.9) !important;
-  backdrop-filter: blur(10px) !important;
-  -webkit-backdrop-filter: blur(10px) !important;
+  background: rgba(255, 255, 255, 0.96) !important;
   box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1) !important;
   color: #1042a4 !important;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Noto Sans JP", sans-serif !important;
@@ -979,8 +967,16 @@ body.egov-fastrender-enabled .EnactStatement,
 body.egov-fastrender-enabled ._div_EnactStatement {
   /* 画面外にある条文・附則・別表ブロックのレイアウト計算と描画をスキップする */
   content-visibility: auto !important;
-  /* 描画前の仮の高さを指定し、一度描画された後は実際の高さを記憶(auto)させる */
-  contain-intrinsic-size: auto 350px !important;
+  /* 描画前の仮の高さのみ指定し（幅は none で制約しない）、一度描画された後は実際の高さを記憶(auto)させる */
+  contain-intrinsic-size: auto none auto 350px !important;
+}
+
+@supports not (content-visibility: auto) {
+  body.egov-fastrender-enabled ._div_Article,
+  body.egov-fastrender-enabled .Article,
+  body.egov-fastrender-enabled article.article {
+    contain: layout style paint !important;
+  }
 }
 
 /* スクロール追従時のアンカー保護 */
@@ -991,7 +987,7 @@ body.egov-fastrender-enabled .main-content {
 
 /* 目次サイドバーと固定UIのレイアウト独立化（スクロール時の不要な再描画・レイアウト波及を遮断） */
 .sidebar,
-[class*="sidebar"],
+#sidebar,
 ._div_Sidebar,
 .toc,
 #titlebar {

@@ -175,51 +175,108 @@ window.egovExt = window.egovExt || {};
 
       if (!normalized) return null;
 
-      // 2. IDセレクタ探索（本則・附則、ハイフン・アンダースコア、深層階層対応）
-      // prefix (Mp または Sp) を厳密に一致させ、本則と附則の誤爆を防止する
-      const candidateSelectors = [
-        // 完全一致（ハイフン / アンダースコア）
-        `[id="${prefix}-At_${normalized}"]`,
-        `[id="${prefix}_At_${normalized}"]`,
-        `[name="${prefix}-At_${normalized}"]`,
-        `[name="${prefix}_At_${normalized}"]`,
-        // ハイフン区切り枝番対応 (例: At_67-15-2)
-        `[id="${prefix}-At_${normalized.replace(/_/g, '-')}"]`,
-        `[id="${prefix}_At_${normalized.replace(/_/g, '-')}"]`,
-        // 単文法令（Paragraph直接型）対応
-        `[id="${prefix}-Pr_${normalized}"]`,
-        `[id="${prefix}_Pr_${normalized}"]`,
-        // 深層階層ID対応（例: Mp-Pa_2-...-At_423 のように prefix で始まり At_X で終わる）
-        `[id^="${prefix}-"][id$="-At_${normalized}"]`,
-        `[id^="${prefix}_"][id$="_At_${normalized}"]`,
-        `[name^="${prefix}-"][name$="-At_${normalized}"]`,
-        `[name^="${prefix}_"][name$="_At_${normalized}"]`
-      ];
-
-      // e-Gov の附則の id は「法令ID-Sp-At_1」（条の無い附則は「法令ID-Sp-Pr_1」）。
-      // 改正法の附則も同じ形で並ぶので、まずこの法令自身の附則（制定時の附則）を探す
-      if (isSuppl) {
-        const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : '';
-        const hyphen = normalized.replace(/_/g, '-');
-        if (lawId) {
-          candidateSelectors.unshift(
-            `[id="${lawId}-Sp-At_${normalized}"]`,
-            `[id="${lawId}-Sp-Pr_${normalized}"]`
-          );
-        }
-        candidateSelectors.push(
-          `[id$="-Sp-At_${normalized}"]`,
-          `[id$="-Sp-At_${hyphen}"]`,
-          `[id$="-Sp-Pr_${normalized}"]`
-        );
-      }
-
       // 畳まれて見えていない要素（旧表示の改正附則など）は飛び先にしない
       const isVisible = (el) => typeof el.checkVisibility !== 'function' || el.checkVisibility();
-      for (const sel of candidateSelectors) {
-        const found = ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, sel) : Array.from(document.querySelectorAll(sel));
-        const el = found.find(isVisible);
-        if (el) return el;
+
+      // 2. ID・name セレクタ探索（本則・附則、ハイフン・アンダースコア、深層階層・同名複数要素の可視候補対応）
+      // prefix (Mp または Sp) を厳密に一致させ、本則と附則の誤爆を防止する
+      const hyphen = normalized.replace(/_/g, '-');
+      const lawId = isSuppl && ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : '';
+
+      if (!ext.hasShadowRoots) {
+        // 2a. O(1) ネイティブハッシュ検索: getElementById / getElementsByName で完全一致を即時解決
+        const directIds = [];
+        if (isSuppl && lawId) {
+          directIds.push(`${lawId}-Sp-At_${normalized}`, `${lawId}-Sp-Pr_${normalized}`);
+        }
+        directIds.push(
+          `${prefix}-At_${normalized}`,
+          `${prefix}_At_${normalized}`
+        );
+        if (hyphen !== normalized) {
+          directIds.push(`${prefix}-At_${hyphen}`, `${prefix}_At_${hyphen}`);
+        }
+        directIds.push(`${prefix}-Pr_${normalized}`, `${prefix}_Pr_${normalized}`);
+
+        for (let i = 0; i < directIds.length; i++) {
+          const id = directIds[i];
+          const el = document.getElementById(id);
+          if (el && isVisible(el)) return el;
+        }
+        if (typeof document.getElementsByName === 'function') {
+          const directNames = [`${prefix}-At_${normalized}`, `${prefix}_At_${normalized}`];
+          for (let i = 0; i < directNames.length; i++) {
+            const byName = document.getElementsByName(directNames[i]);
+            for (let j = 0; j < byName.length; j++) {
+              if (isVisible(byName[j])) return byName[j];
+            }
+          }
+        }
+
+        // 2b. 深層階層IDの絞り込み探索（例: Mp-Pa_2-...-At_423、法令ID-Sp-At_1）
+        //     属性ワイルドカードの回数を最小限（通常2回）に抑え、25万ノードの重複全走査を防ぐ
+        const deepIdSelectors = [
+          `[id^="${prefix}-"][id$="-At_${normalized}"]`,
+          `[id^="${prefix}_"][id$="_At_${normalized}"]`
+        ];
+        if (isSuppl) {
+          deepIdSelectors.push(`[id$="-Sp-At_${normalized}"]`);
+          if (hyphen !== normalized) {
+            deepIdSelectors.push(`[id$="-Sp-At_${hyphen}"]`);
+          }
+          deepIdSelectors.push(`[id$="-Sp-Pr_${normalized}"]`);
+        }
+        for (let i = 0; i < deepIdSelectors.length; i++) {
+          const found = document.querySelectorAll(deepIdSelectors[i]);
+          for (let j = 0; j < found.length; j++) {
+            if (isVisible(found[j])) return found[j];
+          }
+        }
+
+        // 旧様式の <a name="Mp-...-At_N"> は a タグ限定で走査（全25万要素の [name] 走査を回避）
+        const deepNameSelectors = [
+          `a[name^="${prefix}-"][name$="-At_${normalized}"]`,
+          `a[name^="${prefix}_"][name$="_At_${normalized}"]`
+        ];
+        for (let i = 0; i < deepNameSelectors.length; i++) {
+          const found = document.querySelectorAll(deepNameSelectors[i]);
+          for (let j = 0; j < found.length; j++) {
+            if (isVisible(found[j])) return found[j];
+          }
+        }
+      } else {
+        const candidateSelectors = [
+          `[id="${prefix}-At_${normalized}"]`,
+          `[id="${prefix}_At_${normalized}"]`,
+          `[name="${prefix}-At_${normalized}"]`,
+          `[name="${prefix}_At_${normalized}"]`,
+          `[id="${prefix}-At_${hyphen}"]`,
+          `[id="${prefix}_At_${hyphen}"]`,
+          `[id="${prefix}-Pr_${normalized}"]`,
+          `[id="${prefix}_Pr_${normalized}"]`,
+          `[id^="${prefix}-"][id$="-At_${normalized}"]`,
+          `[id^="${prefix}_"][id$="_At_${normalized}"]`,
+          `[name^="${prefix}-"][name$="-At_${normalized}"]`,
+          `[name^="${prefix}_"][name$="_At_${normalized}"]`
+        ];
+        if (isSuppl) {
+          if (lawId) {
+            candidateSelectors.unshift(
+              `[id="${lawId}-Sp-At_${normalized}"]`,
+              `[id="${lawId}-Sp-Pr_${normalized}"]`
+            );
+          }
+          candidateSelectors.push(
+            `[id$="-Sp-At_${normalized}"]`,
+            `[id$="-Sp-At_${hyphen}"]`,
+            `[id$="-Sp-Pr_${normalized}"]`
+          );
+        }
+        for (const sel of candidateSelectors) {
+          const found = ext.deepQuerySelectorAll ? ext.deepQuerySelectorAll(document.body, sel) : Array.from(document.querySelectorAll(sel));
+          const el = found.find(isVisible);
+          if (el) return el;
+        }
       }
 
       // 3. 条見出しテキストによるフォールバック探索
@@ -266,18 +323,21 @@ window.egovExt = window.egovExt || {};
       const searchTerms = Array.from(termSet);
 
       const titles = document.querySelectorAll('._div_ArticleTitle, .ArticleTitle, .paragraphtitle');
-      for (const title of titles) {
-        if (!isVisible(title)) continue;
-        if (ext.SELF_UI_SELECTOR && title.closest && title.closest(ext.SELF_UI_SELECTOR)) continue;
+      for (let ti = 0; ti < titles.length; ti++) {
+        const title = titles[ti];
+        // テキスト照合を先に行い、一致した見出しにのみ重い checkVisibility() を呼ぶ（数千回の強制スタイル計算を根絶）
         const txt = title.textContent.replace(/\s+/g, '');
-        if (searchTerms.some(term => {
+        if (!searchTerms.some(term => {
           if (txt === term) return true;
           if (!txt.startsWith(term)) return false;
           const tail = txt.slice(term.length);
           return !/^[の0-9０-９〇一二三四五六七八九十百千]/.test(tail);
         })) {
-          return title.closest('._div_Article, .Article, Article') || title;
+          continue;
         }
+        if (ext.SELF_UI_SELECTOR && title.closest && title.closest(ext.SELF_UI_SELECTOR)) continue;
+        if (!isVisible(title)) continue;
+        return title.closest('._div_Article, .Article, Article') || title;
       }
 
       return null;

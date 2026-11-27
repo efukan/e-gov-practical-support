@@ -243,26 +243,83 @@ window.egovExt = window.egovExt || {};
 
     if (scrollTop >= 40 && hasLayout) {
       const container = (ext.getLawContainer && ext.getLawContainer()) || document;
-      const articles = container.querySelectorAll('article[id], [id^="Mp-"][id*="At_"], [id*="-Sp-"][id*="At_"]');
       const isDocScroller = !scroller || (ext.isDocumentScroller && ext.isDocumentScroller(scroller));
+      const scRect = (!isDocScroller && scroller)
+        ? scroller.getBoundingClientRect()
+        : { top: 0, left: 0, width: window.innerWidth || 1200, height: vh };
       const viewportTop = (!isDocScroller && scroller)
-        ? Math.max(60, scroller.getBoundingClientRect().top)
+        ? Math.max(60, scRect.top)
         : 60;
       const readLine = viewportTop + 24;
+
+      // 1. O(1) 高速パス: 画面上部の読み位置にある要素を elementFromPoint で直接引き当てる
+      //    （数万個の非表示条文に getBoundingClientRect() を呼んで1秒超フリーズする問題を根絶）
+      if (typeof document.elementFromPoint === 'function' && scRect.width > 0 && scRect.height > 0) {
+        const probeYs = [readLine, viewportTop + 8, readLine + 40, readLine + 88];
+        const probeXs = [scRect.left + scRect.width * 0.5, scRect.left + scRect.width * 0.25, scRect.left + scRect.width * 0.72];
+        for (let yi = 0; yi < probeYs.length; yi++) {
+          const py = probeYs[yi];
+          if (py >= vh * 0.85) continue;
+          for (let xi = 0; xi < probeXs.length; xi++) {
+            const hit = document.elementFromPoint(probeXs[xi], py);
+            if (!hit || (container !== document && !container.contains(hit))) continue;
+            if (hit.closest && hit.closest('.egov-ext-tip, .egov-ext-header-container, .egov-ext-return, #egov-ext-himotoki-btn')) continue;
+            let cur = hit;
+            let fallbackId = '';
+            while (cur && cur !== document.body && cur !== container) {
+              if (cur.id) {
+                if (cur.tagName === 'ARTICLE' ||
+                    (cur.classList && (cur.classList.contains('Article') || cur.classList.contains('_div_Article')))) {
+                  return cur.id;
+                }
+                if (!fallbackId && (cur.id.startsWith('Mp-') || cur.id.includes('-Sp-')) && cur.id.includes('At_')) {
+                  fallbackId = cur.id;
+                }
+              }
+              cur = cur.parentElement;
+            }
+            if (fallbackId) return fallbackId;
+          }
+        }
+      }
+
+      // 2. フォールバック: 条文単位の要素だけを二分探索（O(log N) 回の getBoundingClientRect で特定）
+      let articles = container.querySelectorAll('article[id], section.Article[id], ._div_Article[id], .Article[id]');
+      if (articles.length === 0) {
+        articles = container.querySelectorAll('[id^="Mp-"][id*="At_"], [id*="-Sp-"][id*="At_"]');
+      }
       let bestId = '';
       let bestDist = Infinity;
-      for (let i = 0; i < articles.length; i++) {
-        const el = articles[i];
-        const rect = el.getBoundingClientRect();
-        if (rect.height <= 0 || rect.bottom <= viewportTop + 8 || rect.top >= vh * 0.8) continue;
-        const dist = (rect.top <= readLine && rect.bottom >= readLine)
-          ? 0
-          : Math.min(Math.abs(rect.top - readLine), Math.abs(rect.bottom - readLine));
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestId = el.id;
-          if (dist === 0 && el.tagName === 'ARTICLE') break;
+      const evalRange = (from, to) => {
+        for (let i = from; i <= to; i++) {
+          const el = articles[i];
+          const rect = el.getBoundingClientRect();
+          if (rect.height <= 0 || rect.bottom <= viewportTop + 8 || rect.top >= vh * 0.8) continue;
+          const dist = (rect.top <= readLine && rect.bottom >= readLine)
+            ? 0
+            : Math.min(Math.abs(rect.top - readLine), Math.abs(rect.bottom - readLine));
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestId = el.id;
+            if (dist === 0 && (el.tagName === 'ARTICLE' || (el.classList && (el.classList.contains('Article') || el.classList.contains('_div_Article'))))) break;
+          }
         }
+      };
+      if (articles.length > 32) {
+        let lo = 0;
+        let hi = articles.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const rect = articles[mid].getBoundingClientRect();
+          if (rect.bottom > viewportTop + 8) {
+            hi = mid;
+          } else {
+            lo = mid + 1;
+          }
+        }
+        evalRange(Math.max(0, lo - 2), Math.min(articles.length - 1, lo + 4));
+      } else {
+        evalRange(0, articles.length - 1);
       }
       if (bestId) return bestId;
     }
@@ -300,6 +357,7 @@ window.egovExt = window.egovExt || {};
    */
   function updateHimotokiButton(btn) {
     const lawId = ext.getLawIdFromUrl && ext.getLawIdFromUrl(window.location.href);
+    btn.dataset.lawId = lawId || '';
     const rawId = ext.resolveCurrentProvisionId();
     const path = lawId ? ext.egoIdToHimotokiPath(lawId, rawId) : null;
     const url = path ? (HIMOTOKI_BASE_URL + path) : HIMOTOKI_BASE_URL;
@@ -392,9 +450,10 @@ window.egovExt = window.egovExt || {};
     }
     const container = ext.getOrCreateHeaderContainer();
     const himotoki = document.getElementById(HIMOTOKI_BUTTON_ID);
+    const currentLawId = (ext.getLawIdFromUrl && ext.getLawIdFromUrl(window.location.href)) || '';
     if (!himotoki || !document.body.contains(himotoki)) {
       container.appendChild(createHimotokiButton());
-    } else {
+    } else if (himotoki.dataset.lawId !== currentLawId) {
       updateHimotokiButton(himotoki);
     }
     const search = document.getElementById(SEARCH_BUTTON_ID);

@@ -130,12 +130,22 @@ window.egovExt = window.egovExt || {};
    * @param {string} [color]
    * @param {boolean} [marker=true] - false なら背景色（マーカー）を付けない。マウスを乗せたときの背景は残す
    */
+  let lastAppliedDefColor = null;
+  let lastAppliedDefMarker = null;
+
   ext.applyDefinitionColor = function(color, marker) {
     const safeColor = color || (ext.DEFAULT_SETTINGS && ext.DEFAULT_SETTINGS.definitionColor) || '#00695c';
+    const safeMarker = marker !== false;
     const root = document.documentElement;
     if (root && root.style) {
+      if (lastAppliedDefColor === safeColor && lastAppliedDefMarker === safeMarker &&
+          root.style.getPropertyValue('--egov-def-color') === safeColor) {
+        return;
+      }
+      lastAppliedDefColor = safeColor;
+      lastAppliedDefMarker = safeMarker;
       root.style.setProperty('--egov-def-color', safeColor);
-      root.style.setProperty('--egov-def-bg', marker === false ? 'transparent' : ext.hexToRgba(safeColor, 0.05));
+      root.style.setProperty('--egov-def-bg', safeMarker ? ext.hexToRgba(safeColor, 0.05) : 'transparent');
       root.style.setProperty('--egov-def-bg-hover', ext.hexToRgba(safeColor, 0.12));
     }
   };

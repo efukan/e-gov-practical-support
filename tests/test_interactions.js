@@ -3382,6 +3382,193 @@ async function check(name, fn) {
     return '直接・委譲の両経路でジャンプ押下時の即時非表示を確認';
   });
 
+  await check('definition.js 新様式(article.article/.paragraph)の定義ブロック数検知とTrie最長一致(650語超)', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="main-content"><div class="LawBody">
+        <article class="article" id="Mp-At_2">
+          <div class="paragraph" id="Mp-At_2-Pr_1">
+            <div class="sentence">この法律において「建築」とは行為を、「建築物」とは工作物を、「建築物敷地」とは土地をいう。</div>
+          </div>
+        </article>
+        <article class="article" id="Mp-At_3">
+          <div class="paragraph" id="Mp-At_3-Pr_1">
+            <div class="sentence">建築物敷地における建築物の建築に関する規定を適用する。</div>
+          </div>
+        </article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    const container = ext.getLawContainer();
+    const blockCount = ext.getDefinitionBlockCount(container);
+    if (blockCount !== 4) {
+      throw new Error(`新様式ブロック数(article.article + .paragraph)が不正: ${blockCount} (期待値: 4)`);
+    }
+
+    // 650語のダミー定義を追加して Trie パス（旧600語正規表現上限超え）でも最長一致が保たれることを検証
+    await ext.extractDefinitionsAsync();
+    for (let i = 0; i < 650; i++) {
+      const term = `試験定義用語_${i}`;
+      const defObj = { term, element: window.document.getElementById('Mp-At_2-Pr_1'), source: '第二条', scope: { kind: 'global' }, index: ext.definitionList.length };
+      ext.definitionList.push(defObj);
+      ext.definitionMap.set(term, [defObj]);
+    }
+    ext.enableDefinitionHighlighting();
+    const drain = async () => {
+      for (let g = 0; g < 100; g++) {
+        if (!ext.activeTasks.definitionHighlight) return;
+        await new Promise(r => setTimeout(r, 10));
+      }
+    };
+    await drain();
+
+    const hits = Array.from(window.document.querySelectorAll('#Mp-At_3 .egov-definition-word')).map(el => el.textContent);
+    if (hits.join(',') !== '建築物敷地,建築物,建築') {
+      throw new Error(`Trie 最長一致ハイライトが期待と不一致: ${hits.join(',')}`);
+    }
+    return `新様式ブロック検知(count=${blockCount})・650語超Trie最長一致(${hits.join(' / ')})を確認`;
+  });
+
+  await check('scrollspy.js 重複セットアップ抑止と teardownScrollSpy の安全な解除', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <div class="sidebar"><ul>
+        <li class="tocitem"><a href="#Mp-At_1">第一条</a></li>
+        <li class="tocitem"><a href="#Mp-At_2">第二条</a></li>
+      </ul></div>
+      <div class="main-content"><div class="LawBody">
+        <article class="article" id="Mp-At_1"><div class="sentence">第一条</div></article>
+        <article class="article" id="Mp-At_2"><div class="sentence">第二条</div></article>
+      </div></div>
+    </body></html>`;
+    const { ext } = await createTestEnv(html);
+    ext.setupScrollSpy();
+    const firstObserver = ext.scrollSpyObserver;
+    if (!firstObserver) throw new Error('scrollSpyObserver が生成されませんでした');
+
+    // 同一DOM構造での再呼び出しは Observer を再構築せずそのまま再利用すること
+    ext.setupScrollSpy();
+    if (ext.scrollSpyObserver !== firstObserver) {
+      throw new Error('同一DOM構造で scrollSpyObserver が無駄に再構築されました');
+    }
+
+    ext.teardownScrollSpy();
+    if (ext.scrollSpyObserver !== null) {
+      throw new Error('teardownScrollSpy 後に scrollSpyObserver が null に戻りませんでした');
+    }
+    return '同一構造でのObserver再利用および teardownScrollSpy 解除を確認';
+  });
+
+  await check('quick_toggle.js resolveCurrentProvisionId の elementFromPoint / 二分探索高速パス', async () => {
+    const arts = Array.from({ length: 120 }, (_, i) =>
+      `<article class="article" id="Mp-At_${i + 1}"><div class="paragraph" id="Mp-At_${i + 1}-Pr_1"><div class="sentence">第${i + 1}条本文</div></div></article>`
+    ).join('');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${arts}</div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+
+    let rectCalls = 0;
+    const posMap = new WeakMap();
+    Array.from(window.document.querySelectorAll('article')).forEach((el, idx) => posMap.set(el, idx * 200));
+    window.HTMLElement.prototype.getBoundingClientRect = function() {
+      rectCalls++;
+      if (this === window.document.body) return { top: 0, bottom: 24000, left: 0, right: 1200, width: 1200, height: 24000 };
+      const y = posMap.get(this);
+      if (y !== undefined) {
+        const top = y - (window.scrollY || 0);
+        return { top, bottom: top + 180, left: 0, right: 900, width: 900, height: 180 };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    Object.defineProperty(window, 'scrollY', { value: 12000, configurable: true, writable: true });
+    Object.defineProperty(window, 'pageYOffset', { value: 12000, configurable: true, writable: true });
+
+    // 1. elementFromPoint が命中した場合は O(1) で即返却
+    const targetSentence = window.document.querySelector('#Mp-At_61 .sentence');
+    window.document.elementFromPoint = () => targetSentence;
+    rectCalls = 0;
+    const hitId = ext.resolveCurrentProvisionId();
+    if (hitId !== 'Mp-At_61' || rectCalls > 3) {
+      throw new Error(`elementFromPoint 高速パス失敗: id=${hitId}, rectCalls=${rectCalls}`);
+    }
+
+    // 2. elementFromPoint が空振りしても二分探索で O(log N) 回に収まること
+    window.document.elementFromPoint = () => null;
+    rectCalls = 0;
+    const bsId = ext.resolveCurrentProvisionId();
+    if (bsId !== 'Mp-At_61' || rectCalls > 25) {
+      throw new Error(`二分探索フォールバック失敗: id=${bsId}, rectCalls=${rectCalls}`);
+    }
+    return `elementFromPoint(rect=${1}相当) および 120条二分探索(rect=${rectCalls}回, id=${bsId})を確認`;
+  });
+
+  await check('jump.js 見出しフォールバック探索で不一致見出しへ checkVisibility() を呼ばない', async () => {
+    const arts = Array.from({ length: 50 }, (_, i) =>
+      `<div class="_div_Article"><div class="_div_ArticleTitle">第${i + 1}条</div><div class="_div_ParagraphSentence">本文${i + 1}</div></div>`
+    ).join('');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${arts}</div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, jump: true });
+    ext.setupJumpSearch();
+
+    let visCalls = 0;
+    window.HTMLElement.prototype.checkVisibility = function() {
+      visCalls++;
+      return true;
+    };
+
+    const input = window.document.querySelector('.egov-ext-jump-input');
+    // 存在しない条番号検索: 見出し50件に対して checkVisibility は0回であること
+    visCalls = 0;
+    input.value = '999';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    const missVisCalls = visCalls;
+    if (missVisCalls !== 0) {
+      throw new Error(`不一致検索で checkVisibility が ${missVisCalls} 回呼ばれました（期待値: 0）`);
+    }
+
+    // 一致する条番号検索: 不一致の34件では呼ばれず、一致した1件（+移動処理の可視確認）のみで呼ばれること
+    visCalls = 0;
+    input.value = '35';
+    input.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    if (visCalls === 0 || visCalls > 2) {
+      throw new Error(`一致検索で checkVisibility の呼び出し回数が異常です: ${visCalls}回 (期待値: 1〜2回)`);
+    }
+    return `不一致時 checkVisibility=${missVisCalls}回・一致時=${visCalls}回を確認`;
+  });
+
+  await check('content.js 非テキスト単一設定(backref)トグル時の無関係UIモジュール再実行スキップ', async () => {
+    const { ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, {
+      global: true, horizontal: true, dim: true, conjunction: true, definition: false,
+      scrollspy: true, popup: true, citation: false, backref: true, marker: false
+    });
+    await ext._testContent.handleDynamicContent('settings');
+
+    let spyCalls = 0;
+    let settingsBtnCalls = 0;
+    let headerOffsetCalls = 0;
+    const origSpy = ext.setupScrollSpy;
+    const origBtn = ext.setupSettingsButton;
+    const origOff = ext.updateHeaderOffset;
+    ext.setupScrollSpy = (...a) => { spyCalls++; return origSpy.apply(ext, a); };
+    ext.setupSettingsButton = (...a) => { settingsBtnCalls++; return origBtn.apply(ext, a); };
+    ext.updateHeaderOffset = (...a) => { headerOffsetCalls++; return origOff.apply(ext, a); };
+
+    try {
+      ext.settings.backref = false;
+      await ext._testContent.handleDynamicContent('settings');
+      ext.settings.backref = true;
+      await ext._testContent.handleDynamicContent('settings');
+    } finally {
+      ext.setupScrollSpy = origSpy;
+      ext.setupSettingsButton = origBtn;
+      ext.updateHeaderOffset = origOff;
+    }
+
+    if (spyCalls !== 0 || settingsBtnCalls !== 0 || headerOffsetCalls !== 0) {
+      throw new Error(`backref 単独切替で無関係処理が再実行されました: scrollspy=${spyCalls}, settingsBtn=${settingsBtnCalls}, headerOffset=${headerOffsetCalls}`);
+    }
+    return 'backref 単一トグル時に ScrollSpy・設定ボタン・ヘッダー計測が0回スキップされることを確認';
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

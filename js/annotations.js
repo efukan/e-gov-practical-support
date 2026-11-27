@@ -32,6 +32,7 @@ window.egovExt = window.egovExt || {};
   /** 本文の中で見つからなかったもの（ID → 'missing'（条・項・号が今の表示に無い）| 'changed'（語句が見つからない）） */
   const orphans = new Map();
   let enabled = false;
+  let hasRenderedFlags = false;
   let listenersBound = false;
   let renderToken = 0;
   let needsReload = false;
@@ -277,6 +278,7 @@ window.egovExt = window.egovExt || {};
   }
 
   function removeFlags() {
+    hasRenderedFlags = false;
     document.querySelectorAll('.egov-ext-note-flag').forEach(el => el.remove());
   }
 
@@ -315,8 +317,10 @@ window.egovExt = window.egovExt || {};
     rangesById.clear();
     orphans.clear();
     clearHighlights();
-    withObserverPaused(removeFlags);
-    if (!enabled) return;
+    if (hasRenderedFlags) {
+      withObserverPaused(removeFlags);
+    }
+    if (!enabled || annotations.length === 0) return;
 
     const supportsHighlight = typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight !== 'undefined';
     const groups = new Map();
@@ -338,9 +342,14 @@ window.egovExt = window.egovExt || {};
     if (supportsHighlight) {
       groups.forEach((ranges, name) => CSS.highlights.set(name, new Highlight(...ranges)));
     }
-    withObserverPaused(() => {
-      flags.forEach(([el, ann]) => { if (!addFlag(el, ann)) orphans.set(ann.id, 'missing'); });
-    });
+    if (flags.length > 0) {
+      withObserverPaused(() => {
+        flags.forEach(([el, ann]) => {
+          if (addFlag(el, ann)) hasRenderedFlags = true;
+          else orphans.set(ann.id, 'missing');
+        });
+      });
+    }
   }
 
   /** 本文を書き換える処理（算用数字化・薄字化・接続詞・定義語の下線）が動いているか */
@@ -425,7 +434,7 @@ window.egovExt = window.egovExt || {};
   function renderAfterTextTasks() {
     const token = ++renderToken;
     render();
-    if (!ext.waitForTasks || !ext.activeTasks) return;
+    if (!annotations.length || !ext.waitForTasks || !ext.activeTasks) return;
     if (textTasksRunning()) watchWhileTextTasksRun();
     // 書き換えは本文の差し替えなので、その前に付けた色の範囲は消える。終わるのを待って描き直す。
     // 大きな法令では 60 秒で待ちきれないことがあるので、まだ動いていれば待ち直す（5 回まで）

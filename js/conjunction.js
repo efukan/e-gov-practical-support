@@ -49,21 +49,23 @@ window.egovExt = window.egovExt || {};
     const blocks = ext.collectLeafBlocks(container, targetContainer);
 
     const processConjunction = (block) => {
+      const blockText = block.textContent;
+      if (block._egov_conjDone === blockText) {
+        return;
+      }
+
       // 高速化パス: 接続詞が含まれないブロックは走査をスキップ
-      if (!CONJUNCTION_CHECK_REGEX.test(block.textContent)) {
+      if (!CONJUNCTION_CHECK_REGEX.test(blockText)) {
+        block._egov_conjDone = blockText;
         return;
       }
 
       // 冪等性ガード: 既にこのブロックが接続詞ハイライト済みの場合は二重処理をスキップ
-      if (block.querySelector && block.querySelector('.egov-conjunction')) {
+      if (block.firstElementChild && block.querySelector && block.querySelector('.egov-conjunction')) {
+        block._egov_conjDone = blockText;
         return;
       }
 
-      if (ext.saveOriginalHTML) {
-        ext.saveOriginalHTML(block);
-      }
-
-      const CONJ_SKIP_HINT_RE = /Caption|Title|title|Label|timebar|openingtocitems|appid|ParagraphNum|egov-ext-/;
       const nodes = [];
       const collectConjNodes = (el) => {
         const children = el.childNodes;
@@ -78,9 +80,11 @@ window.egovExt = window.egovExt || {};
             if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
             const cls = typeof ch.className === 'string' ? ch.className : '';
             const id = ch.id || '';
-            if (cls.includes('egov-conjunction')) continue;
-            if ((CONJ_SKIP_HINT_RE.test(cls) || id.startsWith('egov-ext-')) && ch.matches &&
-                (ch.matches(ext.SELF_UI_SELECTOR) || ch.matches(ext.EXCLUDED_SELECTORS))) {
+            if (cls) {
+              if (cls.includes('egov-conjunction')) continue;
+              if (ext.EXCLUDED_CLASS_RE && ext.EXCLUDED_CLASS_RE.test(cls)) continue;
+            }
+            if ((cls.includes('egov-ext-') || id.startsWith('egov-ext-')) && ch.matches && ch.matches(ext.SELF_UI_SELECTOR)) {
               continue;
             }
             collectConjNodes(ch);
@@ -89,6 +93,12 @@ window.egovExt = window.egovExt || {};
       };
       collectConjNodes(block);
 
+      if (nodes.length === 0) {
+        block._egov_conjDone = blockText;
+        return;
+      }
+
+      let saved = false;
       for (let ni = 0; ni < nodes.length; ni++) {
         const node = nodes[ni];
         if (!node.parentNode) continue;
@@ -117,13 +127,20 @@ window.egovExt = window.egovExt || {};
           lastIdx = matchIndex + matchedWord.length;
         }
 
+        if (lastIdx === 0) continue;
+
         // 残りの通常テキスト
         if (lastIdx < text.length) {
           frag.appendChild(document.createTextNode(text.substring(lastIdx)));
         }
 
+        if (!saved && ext.saveOriginalHTML) {
+          ext.saveOriginalHTML(block);
+          saved = true;
+        }
         node.parentNode.replaceChild(frag, node);
       }
+      block._egov_conjDone = blockText;
     };
 
     // targetContainer 指定時（同期処理）か全体処理（非同期チャンク分割）かで分岐

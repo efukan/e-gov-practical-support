@@ -34,6 +34,9 @@ window.egovExt = window.egovExt || {};
    */
   const instances = new Set();
 
+  /** 現在表示中のツールチップ数（0 のときはスクロール・クリック・ホバーの高速ショートカットに使う） */
+  let visibleTooltipCount = 0;
+
   /**
    * 委譲リスナーが登録済みかどうか
    * @type {boolean}
@@ -92,8 +95,16 @@ window.egovExt = window.egovExt || {};
     let currentAnchor = null;
     /** 現在表示待機中のアンカー要素 @type {HTMLElement|null} */
     let pendingAnchor = null;
+    /** このツールチップが現在表示中としてカウントされているか */
+    let isShown = false;
     /** 子ツールチップインスタンスのSet @type {Set<Object>} */
     const children = new Set();
+
+    function setShown(next) {
+      if (isShown === next) return;
+      isShown = next;
+      visibleTooltipCount = Math.max(0, visibleTooltipCount + (next ? 1 : -1));
+    }
 
     /** タイマーをすべて解除する */
     function clearTimers() {
@@ -251,6 +262,7 @@ window.egovExt = window.egovExt || {};
           currentAnchor = anchor;
           position(anchor);
           el.classList.add('visible');
+          setShown(true);
 
           anchor.setAttribute('aria-describedby', el.id);
         };
@@ -286,6 +298,7 @@ window.egovExt = window.egovExt || {};
         const doHide = () => {
           hideTimer = null;
           el.classList.remove('visible');
+          setShown(false);
           if (currentAnchor) {
             currentAnchor.removeAttribute('aria-describedby');
             currentAnchor = null;
@@ -327,6 +340,7 @@ window.egovExt = window.egovExt || {};
       destroy() {
         pendingAnchor = null;
         clearTimers();
+        setShown(false);
         if (parent && parent.children) {
           parent.children.delete(instance);
         }
@@ -439,9 +453,11 @@ window.egovExt = window.egovExt || {};
       if (!combinedSelector) return null;
 
       // ツールチップ自体の内部にある要素は、いかなる場合もホバーアンカーとして扱わない
-      // （条文プレビュー内の別条文リンクや定義語へのホバーによる自壊・誤爆を完全防止）
-      const tipContainer = ext.getComposedTarget(e, '.egov-ext-tip');
-      if (tipContainer) return null;
+      // （表示中のツールチップが無い通常時は closest('.egov-ext-tip') の祖先探索を省略）
+      if (visibleTooltipCount > 0) {
+        const tipContainer = ext.getComposedTarget(e, '.egov-ext-tip');
+        if (tipContainer) return null;
+      }
 
       // 全セレクタをまとめた1回の closest() で判定する
       const anchor = ext.getComposedTarget(e, combinedSelector);
@@ -539,6 +555,7 @@ window.egovExt = window.egovExt || {};
     // ページスクロール検知: ページ全体がスクロールされた際、開いているツールチップを即座に閉じる
     // （ただしツールチップ内部のスクロール要素 .egov-ext-tip-scroll は除外して保護する）
     window.addEventListener('scroll', (e) => {
+      if (visibleTooltipCount === 0) return;
       const target = e.target;
       if (target && target.nodeType === Node.ELEMENT_NODE) {
         if (target.closest('.egov-ext-tip') || target.classList.contains('egov-ext-tip-scroll')) {
@@ -554,6 +571,7 @@ window.egovExt = window.egovExt || {};
 
     // 画面余白クリック（PointerDown）: ツールチップ外部をクリックした際、開いているツールチップを即座に閉じる
     document.addEventListener('pointerdown', (e) => {
+      if (visibleTooltipCount === 0) return;
       const target = e.target;
       if (!target || target.nodeType !== Node.ELEMENT_NODE) return;
       // ツールチップ自体の内部、またはアンカー内のクリックであれば閉じない（ボタンやリンクの操作を保護）

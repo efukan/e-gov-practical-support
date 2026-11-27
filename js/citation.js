@@ -285,6 +285,19 @@ window.egovExt = window.egovExt || {};
     return null;
   }
 
+  let citationBtnTemplate = null;
+  function createCitationButton() {
+    if (!citationBtnTemplate) {
+      const tpl = document.createElement('button');
+      tpl.className = 'egov-ext-citation-btn';
+      tpl.type = 'button';
+      tpl.title = 'この条文の被引用法令一覧を表示';
+      tpl.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z"/></svg>引用`;
+      citationBtnTemplate = tpl;
+    }
+    return citationBtnTemplate.cloneNode(true);
+  }
+
   /**
    * 単一の条文要素に対して「被引用」ボタンを挿入する内部ヘルパー
    * @param {Element} articleEl
@@ -298,12 +311,8 @@ window.egovExt = window.egovExt || {};
     const titleEl = articleEl.querySelector('.ArticleTitle, ._div_ArticleTitle, .articletitle, ._div_articletitle, .article-title, .paragraph-title, .paragraphtitle');
     if (!titleEl) return;
 
-    // ボタン要素の作成 (イベントはグローバルデリゲーションで処理するため貼らない)
-    const btn = document.createElement('button');
-    btn.className = 'egov-ext-citation-btn';
-    btn.type = 'button';
-    btn.title = 'この条文の被引用法令一覧を表示';
-    btn.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor"><path d="M20 2H4c-1.1 0-1.99.9-1.99 2L2 22l4-4h14c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM6 9h12v2H6V9zm8 5H6v-2h8v2zm4-6H6V6h12v2z"/></svg>引用`;
+    // ボタン要素の作成 (テンプレートの cloneNode で SVG パースを1回に抑える)
+    const btn = createCitationButton();
 
     // タイトルの直後に挿入 (インライン)
     // 公職選挙法などのように、_div_ArticleTitle の中に本文が同居しているケースに対応するため、

@@ -870,8 +870,9 @@ window.egovExt = window.egovExt || {};
 
   function getDefinitionBlockCount(root) {
     if (!root || !root.querySelectorAll) return 0;
-    return root.querySelectorAll('._div_Article, .Article, ._div_Paragraph, .Paragraph').length;
+    return root.querySelectorAll('._div_Article, .Article, article.article, ._div_Paragraph, .Paragraph, .paragraph').length;
   }
+  ext.getDefinitionBlockCount = getDefinitionBlockCount;
 
   /**
    * 号の Column 定義の 1 列目（定義される語そのもの）→ その定義。
@@ -1072,7 +1073,7 @@ window.egovExt = window.egovExt || {};
             const site = { start: d.start + 1, end: d.end - 1, def };
             if (sites) sites.push(site); else newDeclSites.set(block, [site]);
           }
-        }, 150);
+        }, 150, { readOnly: true });
         if (state1 && state1.cancelled) {
           ext.definitionExtractionCompleted = false;
           return;
@@ -1140,7 +1141,7 @@ window.egovExt = window.egovExt || {};
             if (!firstDef) firstDef = def;
           }
           if (firstDef) newTermCells.set(cols.termEl, firstDef);
-        }, 150);
+        }, 150, { readOnly: true });
         if (state2 && state2.cancelled) {
           ext.definitionExtractionCompleted = false;
           return;
@@ -1172,6 +1173,7 @@ window.egovExt = window.egovExt || {};
         ext.definitionList = list;
         termCells = newTermCells;
         declSites = newDeclSites;
+        defHighlightGen++;
 
         ext.definitionExtractionCompleted = true;
         ext.extractedLawId = currentLawId;
@@ -1514,6 +1516,7 @@ window.egovExt = window.egovExt || {};
         });
       });
       if (!added) return;
+      defHighlightGen++;
       ext.log('parent definitions merged:', added, loaded.map(l => l.law.lawTitle));
       // まだ下線の無い所にだけ付け足す（付けた下線はそのまま）
       ext.enableDefinitionHighlighting();
@@ -1557,7 +1560,7 @@ window.egovExt = window.egovExt || {};
    * @param {Element} block
    * @returns {Object|null}
    */
-  function resolveDefAt(term, ctx, block) {
+  function resolveDefAt(term, ctx, block, blockOrderMap, blockOrder) {
     const defs = defsOf(term);
     let best = null;
     for (let i = 0; i < defs.length; i++) {
@@ -1567,25 +1570,115 @@ window.egovExt = window.egovExt || {};
       if (scope && scope.kind === 'articles' && !(ctx.articleId && scope.ids.has(ctx.articleId))) continue;
       // 「以下「X」という」は宣言より後ろでだけ効く（旧形式の pattern 1 も同じ扱い）
       const after = def.after || (def.pattern === 1 && !def.scope ? def.element : null);
-      if (after && after !== block && !after.contains(block) &&
-          !(after.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+      if (after && after !== block) {
+        const afterOrder = blockOrderMap ? blockOrderMap.get(after) : undefined;
+        if (afterOrder !== undefined && blockOrder !== undefined) {
+          if (blockOrder < afterOrder) continue;
+        } else if (!after.contains(block) &&
+            !(after.compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+          continue;
+        }
+      }
       if (!best || scopeRank(def) < scopeRank(best)) best = def;
     }
     return best;
   }
 
   /**
-   * 定義語ハイライト用の頭文字別バケットキャッシュ（同期呼び出し連発時の再ソート・配列再生成を防止）
-   * @type {Map<string, string[]>|null}
+   * 定義語ハイライト用の Trie ＋ 先頭文字コードビットマップキャッシュ。
+   * 定義語が 1,200 語を超える地方税法のような大規模法令でも、O(テキスト長) で高速照合できる。
    */
-  let cachedBuckets = null;
-  let cachedBucketsSize = -1;
-  let cachedBucketsKeySet = new Set();
-  let cachedTermCheckRe = null;
-  let cachedTermSearchRe = null;
+  let cachedTrieRoot = null;
+  let cachedHeadBitmap = null;
+  let cachedTrieSize = -1;
+  let cachedTrieKeySet = new Set();
+  let defHighlightGen = 1;
 
-  function escapeRegExpDef(s) {
-    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  function makeTrieNode() {
+    return { singleCode: -1, singleChild: null, children: null, term: null };
+  }
+
+  function getTrieChild(node, code) {
+    if (node.singleCode === code) return node.singleChild;
+    return node.children ? node.children.get(code) : undefined;
+  }
+
+  function insertTrieTerm(root, term) {
+    let node = root;
+    for (let i = 0; i < term.length; i++) {
+      const code = term.charCodeAt(i);
+      let next;
+      if (node.singleCode === code) {
+        next = node.singleChild;
+      } else if (node.singleCode === -1 && !node.children) {
+        next = makeTrieNode();
+        node.singleCode = code;
+        node.singleChild = next;
+      } else {
+        if (!node.children) {
+          node.children = new Map();
+          node.children.set(node.singleCode, node.singleChild);
+          node.singleCode = -2;
+          node.singleChild = null;
+        }
+        next = node.children.get(code);
+        if (!next) {
+          next = makeTrieNode();
+          node.children.set(code, next);
+        }
+      }
+      node = next;
+    }
+    node.term = term;
+  }
+
+  function ensureDefinitionTrie() {
+    let needsRebuild = !cachedTrieRoot || cachedTrieSize !== ext.definitionMap.size;
+    if (!needsRebuild) {
+      for (const term of ext.definitionMap.keys()) {
+        if (!cachedTrieKeySet.has(term)) {
+          needsRebuild = true;
+          break;
+        }
+      }
+    }
+    if (needsRebuild) {
+      cachedTrieRoot = makeTrieNode();
+      cachedHeadBitmap = new Uint8Array(65536);
+      cachedTrieKeySet = new Set();
+      ext.definitionMap.forEach((_, term) => {
+        if (!term) return;
+        cachedTrieKeySet.add(term);
+        cachedHeadBitmap[term.charCodeAt(0)] = 1;
+        insertTrieTerm(cachedTrieRoot, term);
+      });
+      cachedTrieSize = ext.definitionMap.size;
+      defHighlightGen++;
+    }
+  }
+
+  /**
+   * テキスト内に定義語が1語でも出現するかを Trie + ビットマップで高速判定する
+   * @param {string} text
+   * @param {Object} root
+   * @param {Uint8Array} headBitmap
+   * @returns {boolean}
+   */
+  function hasAnyTermInText(text, root, headBitmap) {
+    const len = text.length;
+    for (let i = 0; i < len; i++) {
+      const c0 = text.charCodeAt(i);
+      if (headBitmap[c0] === 0) continue;
+      let node = getTrieChild(root, c0);
+      if (!node) continue;
+      if (node.term !== null) return true;
+      for (let j = i + 1; j < len; j++) {
+        node = getTrieChild(node, text.charCodeAt(j));
+        if (!node) break;
+        if (node.term !== null) return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -1601,51 +1694,47 @@ window.egovExt = window.egovExt || {};
       return;
     }
 
-    // 定義語セットが変化していない場合はキャッシュ済みバケットと正規表現を再利用する
-    let needsRebuild = !cachedBuckets || cachedBucketsSize !== ext.definitionMap.size;
-    if (!needsRebuild) {
-      for (const term of ext.definitionMap.keys()) {
-        if (!cachedBucketsKeySet.has(term)) {
-          needsRebuild = true;
-          break;
-        }
-      }
-    }
-
-    if (needsRebuild) {
-      // 語の頭の 1 字ごとに、長い語から順に並べる（同じ位置では長い語を先に試す）
-      cachedBuckets = new Map();
-      cachedBucketsKeySet = new Set();
-      const allTerms = [];
-      ext.definitionMap.forEach((_, term) => {
-        if (!term) return;
-        cachedBucketsKeySet.add(term);
-        allTerms.push(term);
-        const head = term[0];
-        const arr = cachedBuckets.get(head);
-        if (arr) arr.push(term); else cachedBuckets.set(head, [term]);
-      });
-      cachedBuckets.forEach(arr => arr.sort((a, b) => b.length - a.length));
-      cachedBucketsSize = ext.definitionMap.size;
-
-      // V8正規表現エンジンで未一致区間を一気にスキップするための結合パターンを構築
-      if (allTerms.length > 0 && allTerms.length <= 600) {
-        allTerms.sort((a, b) => b.length - a.length);
-        const pattern = allTerms.map(escapeRegExpDef).join('|');
-        cachedTermCheckRe = new RegExp(pattern);
-        cachedTermSearchRe = new RegExp(pattern, 'g');
-      } else {
-        cachedTermCheckRe = null;
-        cachedTermSearchRe = null;
-      }
-    }
-    const buckets = cachedBuckets;
-    const termCheckRe = cachedTermCheckRe;
-    const termSearchRe = cachedTermSearchRe;
+    ensureDefinitionTrie();
+    const trieRoot = cachedTrieRoot;
+    const headBitmap = cachedHeadBitmap;
+    const currentGen = defHighlightGen;
 
     const container = targetContainer || ext.getLawContainer();
     const blocks = ext.collectLeafBlocks(container, targetContainer);
 
+    // 全体走査時は文書順インデックスを事前構築し、resolveDefAt 内の compareDocumentPosition を O(1) 化
+    let blockOrderMap = null;
+    if (!targetContainer && blocks.length > 0) {
+      blockOrderMap = new WeakMap();
+      for (let bi = 0; bi < blocks.length; bi++) {
+        blockOrderMap.set(blocks[bi], bi);
+      }
+    }
+
+    // 兄弟ブロック間で同一の単位要素・パース結果を共有するキャッシュ
+    const unitByParent = new WeakMap();
+    const parsedIdCache = new Map();
+    const locateUnitCached = (el) => {
+      const parent = el && el.parentElement;
+      if (parent && !(el.id && UNIT_ID_RE.test(el.id)) &&
+          !(typeof el.className === 'string' && OLD_SUBITEM_RE.test(el.className))) {
+        if (unitByParent.has(parent)) return unitByParent.get(parent);
+        const u = locateUnit(parent);
+        unitByParent.set(parent, u);
+        return u;
+      }
+      return locateUnit(el);
+    };
+    const parseUnitIdCached = (id) => {
+      let info = parsedIdCache.get(id);
+      if (info === undefined) {
+        info = parseUnitId(id);
+        parsedIdCache.set(id, info);
+      }
+      return info;
+    };
+
+    const matchedTermsBuf = [];
     let highlightedCount = 0;
 
     /**
@@ -1720,51 +1809,52 @@ window.egovExt = window.egovExt || {};
     const processHighlight = (block) => {
       const blockText = block.textContent;
       if (!blockText) return;
+      if (block._egov_defGen === currentGen && block._egov_defText === blockText) return;
+
       const hasDecl = declSites.has(block);
-      const isCellDef = !hasDecl && !(termCheckRe && termCheckRe.test(blockText)) ? Boolean(cellDefOfBlock(block)) : false;
-      if (termCheckRe) {
-        if (!hasDecl && !termCheckRe.test(blockText) && !isCellDef) return;
-      } else if (!isCellDef) {
-        // 候補の頭の字が 1 つも無ければ何もしない
-        let hasCandidate = false;
-        for (let i = 0; i < blockText.length; i++) {
-          if (buckets.has(blockText[i])) { hasCandidate = true; break; }
-        }
-        if (!hasCandidate) return;
+      const hasTerm = hasAnyTermInText(blockText, trieRoot, headBitmap);
+      const isCellDef = (!hasDecl && !hasTerm) ? Boolean(cellDefOfBlock(block)) : false;
+      if (!hasDecl && !hasTerm && !isCellDef) {
+        block._egov_defGen = currentGen;
+        block._egov_defText = blockText;
+        return;
       }
 
-      const unit = locateUnit(block);
-      const info = unit ? parseUnitId(unit.id) : null;
+      const unit = locateUnitCached(block);
+      const info = unit ? parseUnitIdCached(unit.id) : null;
       const ctx = { group: info ? info.group : null, articleId: info ? info.articleId : null };
+      const blockOrder = blockOrderMap ? blockOrderMap.get(block) : undefined;
       const resolved = new Map();
       const defAt = (term) => {
-        if (!resolved.has(term)) resolved.set(term, resolveDefAt(term, ctx, block));
+        if (!resolved.has(term)) resolved.set(term, resolveDefAt(term, ctx, block, blockOrderMap, blockOrder));
         return resolved.get(term);
       };
 
       // 前後の字を見るため、ブロック全体の文字列の中での各テキストノードの位置を控える
       const nodes = collectTextNodes(block);
-      const full = nodes.map(n => n.node.nodeValue).join('');
+      const full = nodes.length === 1 ? nodes[0].node.nodeValue : nodes.map(n => n.node.nodeValue).join('');
 
       // この中で宣言している箇所。抽出のあとで本文が書き換わって位置がずれていたら使わない
       const sites = [];
-      (declSites.get(block) || []).forEach(site => {
-        if (full.slice(site.start, site.end).replace(/[\s　]+/g, '') === site.def.term) {
-          sites.push(site);
-          return;
-        }
-        const forms = [site.def.term];
-        if (ext.convertLawTextToHorizontal) forms.push(ext.convertLawTextToHorizontal(site.def.term));
-        for (const form of forms) {
-          const at = full.indexOf(`「${form}」`);
-          if (at >= 0) {
-            sites.push({ start: at + 1, end: at + 1 + form.length, def: site.def });
-            break;
+      if (hasDecl) {
+        (declSites.get(block) || []).forEach(site => {
+          if (full.slice(site.start, site.end).replace(/[\s　]+/g, '') === site.def.term) {
+            sites.push(site);
+            return;
           }
+          const forms = [site.def.term];
+          if (ext.convertLawTextToHorizontal) forms.push(ext.convertLawTextToHorizontal(site.def.term));
+          for (const form of forms) {
+            const at = full.indexOf(`「${form}」`);
+            if (at >= 0) {
+              sites.push({ start: at + 1, end: at + 1 + form.length, def: site.def });
+              break;
+            }
+          }
+        });
+        if (sites.length > 1) {
+          sites.sort((a, b) => a.start - b.start);
         }
-      });
-      if (sites.length > 1) {
-        sites.sort((a, b) => a.start - b.start);
       }
 
       // ブロック全体の文字列の上で、塗る範囲を先に決める。語がテキストノードをまたぐことがある
@@ -1772,64 +1862,74 @@ window.egovExt = window.egovExt || {};
       const singleNode = nodes.length === 1;
       const charNode = singleNode ? null : new Int32Array(full.length);
       if (!singleNode) {
-        nodes.forEach((n, k) => charNode.fill(k, n.start, n.start + n.node.nodeValue.length));
+        for (let k = 0; k < nodes.length; k++) {
+          const n = nodes[k];
+          charNode.fill(k, n.start, n.start + n.node.nodeValue.length);
+        }
       }
       const usable = (k) => !nodes[k].skip && !nodes[k].cellDef;
 
       /** @type {{start: number, end: number, def: Object, kind: 'word'|'decl', term: string}[]} */
       const ranges = [];
       let i = 0;
+      const fullLen = full.length;
       let nextSiteIdx = 0;
-      while (i < full.length) {
-        if (termSearchRe) {
+      while (i < fullLen) {
+        if (sites.length > 0) {
           while (nextSiteIdx < sites.length && sites[nextSiteIdx].end <= i) nextSiteIdx++;
-          const siteNext = nextSiteIdx < sites.length ? Math.max(i, sites[nextSiteIdx].start) : full.length;
-          termSearchRe.lastIndex = i;
-          const m = termSearchRe.exec(full);
-          const termNext = m ? m.index : full.length;
-          const nextPos = Math.min(siteNext, termNext);
-          if (nextPos >= full.length) break;
-          i = nextPos;
+          const site = nextSiteIdx < sites.length ? sites[nextSiteIdx] : null;
+          if (site && i >= site.start && i < site.end) {
+            const kSite = singleNode ? 0 : charNode[i];
+            if (usable(kSite)) {
+              ranges.push({ start: i, end: site.end, def: site.def, kind: 'decl', term: site.def.term });
+              i = site.end;
+              continue;
+            }
+          }
         }
+        const c0 = full.charCodeAt(i);
+        if (headBitmap[c0] === 0) { i++; continue; }
         const k0 = singleNode ? 0 : charNode[i];
         if (!usable(k0)) { i++; continue; }
-        // 鉤括弧の宣言の中：定義している箇所の印
-        const site = sites.length ? sites.find(x => i >= x.start && i < x.end) : null;
-        if (site) {
-          ranges.push({ start: i, end: site.end, def: site.def, kind: 'decl', term: site.def.term });
-          i = site.end;
-          continue;
+
+        let node = getTrieChild(trieRoot, c0);
+        if (!node) { i++; continue; }
+
+        matchedTermsBuf.length = 0;
+        if (node.term !== null) matchedTermsBuf.push(node.term);
+        for (let j = i + 1; j < fullLen; j++) {
+          node = getTrieChild(node, full.charCodeAt(j));
+          if (!node) break;
+          if (node.term !== null) matchedTermsBuf.push(node.term);
         }
-        const candidates = buckets.get(full[i]);
+
         let matched = null;
-        if (candidates) {
-          for (let c = 0; c < candidates.length; c++) {
-            const term = candidates[c];
-            if (!full.startsWith(term, i)) continue;
-            const end = i + term.length;
-            let ok = true;
-            let inLink = false;
-            if (singleNode) {
-              inLink = nodes[0].inLink;
-            } else {
-              for (let j = i; j < end; j++) {
-                const k = charNode[j];
-                if (!usable(k)) { ok = false; break; }
-                if (nodes[k].inLink) inLink = true;
-              }
+        // Trie は短い語から順に積まれるため、末尾（長い語）から順に試して最長一致を優先する
+        for (let c = matchedTermsBuf.length - 1; c >= 0; c--) {
+          const term = matchedTermsBuf[c];
+          const end = i + term.length;
+          let ok = true;
+          let inLink = false;
+          if (singleNode) {
+            inLink = nodes[0].inLink;
+          } else {
+            for (let j = i; j < end; j++) {
+              const k = charNode[j];
+              if (!usable(k)) { ok = false; break; }
+              if (nodes[k].inLink) inLink = true;
             }
-            if (!ok) continue;
-            // 宣言の括弧の中（「建築物」とは）は語そのものなので塗らない
-            if (full[i - 1] === '「' && full[end] === '」') continue;
-            // 「法第二条」の「法」はリンクになっており、参照条文のポップアップが受け持つ
-            if (inLink && LAW_KIND_TERM_RE.test(term)) continue;
-            if (!isDefUseAllowed(full, i, end)) continue;
-            const def = defAt(term);
-            if (!def) continue;
-            if (def.after === block && i < (def.afterOffset || 0)) continue;
-            matched = { start: i, end, def, kind: 'word', term };
-            break;
           }
+          if (!ok) continue;
+          // 宣言の括弧の中（「建築物」とは）は語そのものなので塗らない
+          if (full[i - 1] === '「' && full[end] === '」') continue;
+          // 「法第二条」の「法」はリンクになっており、参照条文のポップアップが受け持つ
+          if (inLink && LAW_KIND_TERM_RE.test(term)) continue;
+          if (!isDefUseAllowed(full, i, end)) continue;
+          const def = defAt(term);
+          if (!def) continue;
+          if (def.after === block && i < (def.afterOffset || 0)) continue;
+          matched = { start: i, end, def, kind: 'word', term };
+          break;
         }
         if (matched) {
           ranges.push(matched);
@@ -1905,6 +2005,9 @@ window.egovExt = window.egovExt || {};
           node.parentNode.replaceChild(frag, node);
         }
       });
+
+      block._egov_defGen = currentGen;
+      block._egov_defText = blockText;
     };
 
     if (targetContainer) {
@@ -1926,6 +2029,7 @@ window.egovExt = window.egovExt || {};
    */
   ext.disableDefinitionHighlighting = function() {
     definitionGeneration++;
+    defHighlightGen++;
     ext.cancelTask('definitionHighlight');
     ext.cancelTask('definitionExtract');
     ext.definitionExtractionCompleted = false;

@@ -21,6 +21,8 @@ window.egovExt = window.egovExt || {};
 
   /** 目次自動スクロールのデバウンス用タイマーID */
   let tocScrollTimer = null;
+  /** 本文スクロール静止後にアクティブ項目を選び直すためのタイマーID */
+  let spySettleTimer = null;
   /** スクロール静止待ちのために監視中のスクロール対象とリスナー */
   let scrollDeferTarget = null;
   let scrollDeferListener = null;
@@ -52,6 +54,10 @@ window.egovExt = window.egovExt || {};
     if (tocScrollTimer !== null) {
       clearTimeout(tocScrollTimer);
       tocScrollTimer = null;
+    }
+    if (spySettleTimer !== null) {
+      clearTimeout(spySettleTimer);
+      spySettleTimer = null;
     }
     if (scrollDeferTarget && scrollDeferListener) {
       scrollDeferTarget.removeEventListener('scroll', scrollDeferListener, true);
@@ -230,11 +236,19 @@ window.egovExt = window.egovExt || {};
     // section#revision 等の内側スクロール枠の scroll も getLawScrollContainer()（同期レイアウト）なしで確実に捕捉する
     scrollDeferTarget = document;
     scrollDeferListener = (e) => {
-      if (tocScrollTimer === null || !prevActiveLink) return;
       const target = e && e.target;
       if (target && target.nodeType === 1 && (target === sidebar || (sidebar.contains && sidebar.contains(target)))) {
         return;
       }
+      // 帯の出入りが起きない小さな移動（隣の条へのジャンプ等）でも、スクロール静止後に選び直す
+      if (spySettleTimer !== null) clearTimeout(spySettleTimer);
+      spySettleTimer = setTimeout(() => {
+        spySettleTimer = null;
+        if (activeElements.size > 1 && !ext.scrollSpyRafId) {
+          ext.scrollSpyRafId = raf(updateActiveSpy);
+        }
+      }, 150);
+      if (tocScrollTimer === null || !prevActiveLink) return;
       scheduleTocAutoScroll(prevActiveLink);
     };
     document.addEventListener('scroll', scrollDeferListener, { capture: true, passive: true });
@@ -251,6 +265,31 @@ window.egovExt = window.egovExt || {};
       if (id.includes('Ch_')) return 2;
       if (id.includes('Pa_')) return 1;
       return 0;
+    };
+
+    /** 本文のスクロール枠（初回に1度だけ求めて使い回す） */
+    let readingScroller = null;
+
+    /**
+     * 「いま読んでいる位置」の目安線（画面上端からの px）を返す。
+     * 条文へ移動したとき条はスクロール枠の上端から --egov-header-offset の位置に置かれるので、その少し下とする。
+     * @returns {number}
+     */
+    const getReadingLine = () => {
+      if (!readingScroller || !readingScroller.isConnected) {
+        readingScroller = ext.getLawScrollContainer ? ext.getLawScrollContainer() : null;
+      }
+      let base = 0;
+      const isDoc = !readingScroller || readingScroller === document.scrollingElement ||
+        readingScroller === document.documentElement || readingScroller === document.body;
+      if (!isDoc && readingScroller.getBoundingClientRect) {
+        base = Math.max(0, readingScroller.getBoundingClientRect().top);
+      }
+      const offsetStr = document.documentElement && document.documentElement.style
+        ? document.documentElement.style.getPropertyValue('--egov-header-offset')
+        : '';
+      const offset = parseFloat(offsetStr);
+      return base + (isFinite(offset) ? offset : 12) + 24;
     };
 
     /**
@@ -283,26 +322,29 @@ window.egovExt = window.egovExt || {};
 
       let bestTarget = bestCandidates[0];
       if (bestCandidates.length > 1) {
-        // 同階層の複数要素が同時にビューポート帯域にある場合のみ Rect を比較する
-        let bestVisibleHeight = -1;
-        let bestTop = Infinity;
-        const zoneTop = window.innerHeight * 0.1;
-        const zoneBottom = window.innerHeight * 0.5;
+        // 同階層の複数要素が同時にビューポート帯域にある場合のみ Rect を比較する。
+        // 「帯の中で一番大きく見えている要素」で選ぶと、短い条へジャンプしたときに
+        // すぐ下の長い条（例: 第230条へ飛んだのに第230条の2）が光ってしまうため、
+        // 読んでいる位置の目安線（ジャンプ時に条が置かれる位置の少し下）を最後に越えた要素を選ぶ。
+        const readingLine = getReadingLine();
+        let above = null;
+        let aboveTop = -Infinity;
+        let topmost = null;
+        let topmostTop = Infinity;
 
         for (let i = 0; i < bestCandidates.length; i++) {
           const el = bestCandidates[i];
-          const rect = el.getBoundingClientRect();
-          const top = Math.max(rect.top, zoneTop);
-          const bottom = Math.min(rect.bottom, zoneBottom);
-          const visibleHeight = Math.max(0, bottom - top);
-
-          if (visibleHeight > bestVisibleHeight ||
-              (visibleHeight === bestVisibleHeight && rect.top < bestTop)) {
-            bestTarget = el;
-            bestVisibleHeight = visibleHeight;
-            bestTop = rect.top;
+          const top = el.getBoundingClientRect().top;
+          if (top <= readingLine && top > aboveTop) {
+            above = el;
+            aboveTop = top;
+          }
+          if (top < topmostTop) {
+            topmost = el;
+            topmostTop = top;
           }
         }
+        bestTarget = above || topmost || bestTarget;
       }
 
       const id = bestTarget.id || bestTarget.name;

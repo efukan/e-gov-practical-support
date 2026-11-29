@@ -3839,6 +3839,58 @@ async function check(name, fn) {
     return '目次欄の外（改正履歴欄の裏）に隠れたリンクは追従し、見えているリンクでは scrollIntoView しないことを確認';
   });
 
+  await check('ScrollSpy 回帰: 短い条へジャンプしたとき、帯の中で大きく見えている次の条ではなく読んでいる位置の条を光らせ、静止後にも選び直す', async () => {
+    const html = `<!DOCTYPE html><html><body>
+      <aside id="sidebar" class="sidebar"><div id="paneholder-toc" style="overflow-y: auto"><ul>
+        <li class="tocitem" id="toc-230"><a href="#Mp-At_230">第二百三十条</a></li>
+        <li class="tocitem" id="toc-230_2"><a href="#Mp-At_230_2">第二百三十条の二</a></li>
+      </ul></div></aside>
+      <div class="main-content"><section id="revision" style="overflow-y: auto"><div class="LawBody">
+        <article class="article" id="Mp-At_230"><div class="sentence">短い条</div></article>
+        <article class="article" id="Mp-At_230_2"><div class="sentence">長い条</div></article>
+      </div></section></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS);
+    ext.isTOCInteracting = false;
+    ext.teardownScrollSpy();
+    let ioCallback = null;
+    window.IntersectionObserver = class MockIO { constructor(cb) { ioCallback = cb; } observe() {} disconnect() {} };
+    global.IntersectionObserver = window.IntersectionObserver;
+
+    const doc = window.document;
+    const rect = (top, bottom) => ({ top, bottom, left: 0, right: 900, width: 900, height: bottom - top, x: 0, y: top });
+    const sec = doc.getElementById('revision');
+    sec.getBoundingClientRect = () => rect(145, 900);
+    ext.getLawScrollContainer = () => sec;
+    doc.documentElement.style.setProperty('--egov-header-offset', '12px');
+    const a230 = doc.getElementById('Mp-At_230');
+    const a230b = doc.getElementById('Mp-At_230_2');
+    // 第230条へジャンプした直後: 第230条は枠の上端+12px に短く、第230条の2 はその下に長く見えている
+    let pos = { a: [157, 200], b: [200, 1400] };
+    a230.getBoundingClientRect = () => rect(pos.a[0], pos.a[1]);
+    a230b.getBoundingClientRect = () => rect(pos.b[0], pos.b[1]);
+
+    ext.setupScrollSpy();
+    ioCallback([{ isIntersecting: true, target: a230 }, { isIntersecting: true, target: a230b }]);
+    await new Promise(r => setTimeout(r, 60));
+    const link230 = doc.querySelector('#toc-230 a');
+    const link230b = doc.querySelector('#toc-230_2 a');
+    if (!link230.classList.contains('active-spy')) {
+      throw new Error(`第230条へジャンプしたのに ${link230b.classList.contains('active-spy') ? '第230条の2' : '何も'} が光りました`);
+    }
+
+    // 帯の出入りなしに第230条の2 へ移動（隣の条へのジャンプ）→ スクロール静止後に選び直されること
+    pos = { a: [114, 157], b: [157, 1357] };
+    doc.dispatchEvent(new window.Event('scroll'));
+    await new Promise(r => setTimeout(r, 250));
+    if (!link230b.classList.contains('active-spy') || link230.classList.contains('active-spy')) {
+      throw new Error('帯の出入りが無い移動の後、スクロール静止後に第230条の2 へ選び直されませんでした');
+    }
+    ext.teardownScrollSpy();
+    return 'ジャンプ先の短い条を光らせ、隣の条への移動もスクロール静止後に反映されることを確認';
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

@@ -177,6 +177,41 @@ window.egovExt = window.egovExt || {};
       ? requestAnimationFrame
       : (fn) => setTimeout(fn, 0);
 
+    /**
+     * 目次リンクが、実際に目次として見えている範囲に収まっているかを調べる。
+     * e-Gov の目次は aside#sidebar そのものではなく、その中の #paneholder-toc（改正履歴欄の下）でスクロールする。
+     * aside の枠だけで判定すると、改正履歴欄の裏に隠れた位置（目次枠の上側）を「見えている」と誤判定し、
+     * 本文を上へスクロールしたときに目次が追従しなくなるため、リンクから aside までの
+     * はみ出しを切り取る祖先（overflow が visible 以外）すべての枠と画面の枠を重ねて判定する。
+     * スクロール静止後に1回だけ呼ばれるので、数段の getComputedStyle は負荷にならない。
+     * @param {Element} link
+     * @returns {boolean}
+     */
+    const isLinkVisibleInToc = (link) => {
+      if (!link.getBoundingClientRect) return false;
+      const linkRect = link.getBoundingClientRect();
+      if (linkRect.height <= 0 && linkRect.width <= 0) return true; // 目次が非表示（狭い画面等）なら何もしない
+      let top = 0;
+      let bottom = window.innerHeight || Infinity;
+      let node = link.parentElement || (link.parentNode && link.parentNode.host) || null;
+      while (node && node.nodeType === 1) {
+        const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(node) : null;
+        if (cs && (cs.overflowY !== 'visible' || cs.overflowX !== 'visible')) {
+          const r = node.getBoundingClientRect();
+          if (r.height > 0) {
+            if (r.top > top) top = r.top;
+            if (r.bottom < bottom) bottom = r.bottom;
+          }
+        }
+        if (node === sidebar) break;
+        node = node.parentElement || (node.parentNode && node.parentNode.host) || null;
+      }
+      if (bottom - top <= 0) return true;
+      // 目次枠より背の高いリンクは、上端が見えていれば十分とする（nearest で行ったり来たりしないように）
+      if (linkRect.height >= bottom - top) return linkRect.top >= top - 1 && linkRect.top < bottom;
+      return linkRect.top >= top - 1 && linkRect.bottom <= bottom + 1;
+    };
+
     // 本文スクロール中は目次の scrollIntoView 発火を先送りし、スクロール静止後にまとめて追従させる。
     // （スクロール中に scrollIntoView を呼ぶと、content-visibility: auto 適用中の巨大法令全体へ
     //   1回70ms超の同期レイアウト再計算が波及するため）
@@ -186,12 +221,7 @@ window.egovExt = window.egovExt || {};
       tocScrollTimer = setTimeout(() => {
         tocScrollTimer = null;
         if (ext.isTOCInteracting || prevActiveLink !== activeLink || !activeLink.isConnected) return;
-        const sbRect = sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
-        const linkRect = activeLink.getBoundingClientRect ? activeLink.getBoundingClientRect() : null;
-        if (sbRect && linkRect && sbRect.height > 0 && linkRect.height > 0 &&
-            linkRect.top >= sbRect.top && linkRect.bottom <= sbRect.bottom) {
-          return;
-        }
+        if (isLinkVisibleInToc(activeLink)) return;
         activeLink.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }, 180);
     };

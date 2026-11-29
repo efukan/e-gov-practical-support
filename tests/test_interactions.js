@@ -3775,6 +3775,70 @@ async function check(name, fn) {
     return 'section直下span変換・jump特殊文字/重複ID可視解決・空白入り語セル宣言装飾の全てを確認';
   });
 
+  await check('ScrollSpy 回帰: 目次枠（#paneholder-toc）の上に隠れたリンクも追従スクロールする（aside 全体の枠で誤判定しない）', async () => {
+    // e-Gov の実構造: aside#sidebar の中で、改正履歴欄の下にある目次欄だけがスクロールする
+    const html = `<!DOCTYPE html><html><body>
+      <aside id="sidebar" class="sidebar">
+        <div id="paneholder-revisions" style="overflow-y: auto"></div>
+        <div id="paneholder-toc" style="overflow-y: auto"><ul>
+          <li class="tocitem" id="toc-1"><a href="#Mp-At_1">第一条</a></li>
+          <li class="tocitem" id="toc-2"><a href="#Mp-At_2">第二条</a></li>
+        </ul></div>
+      </aside>
+      <div class="main-content"><div class="LawBody">
+        <article class="article" id="Mp-At_1"><div class="sentence">第一条</div></article>
+        <article class="article" id="Mp-At_2"><div class="sentence">第二条</div></article>
+      </div></div>
+    </body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS);
+    ext.isTOCInteracting = false;
+    ext.teardownScrollSpy();
+
+    let ioCallback = null;
+    window.IntersectionObserver = class MockIO {
+      constructor(cb) { ioCallback = cb; }
+      observe() {}
+      disconnect() {}
+    };
+    global.IntersectionObserver = window.IntersectionObserver;
+
+    const rect = (top, bottom) => ({ top, bottom, left: 0, right: 300, width: 300, height: bottom - top, x: 0, y: top });
+    const doc = window.document;
+    doc.getElementById('sidebar').getBoundingClientRect = () => rect(145, 900);
+    doc.getElementById('paneholder-toc').getBoundingClientRect = () => rect(523, 900);
+    const link1 = doc.querySelector('#toc-1 a');
+    const link2 = doc.querySelector('#toc-2 a');
+    // 第一条のリンクは目次欄の上側（改正履歴欄の裏 = aside の枠内だが見えない位置）、第二条は目次欄の中
+    link1.getBoundingClientRect = () => rect(200, 240);
+    link2.getBoundingClientRect = () => rect(600, 640);
+    const scrolled = [];
+    link1.scrollIntoView = () => scrolled.push('1');
+    link2.scrollIntoView = () => scrolled.push('2');
+
+    ext.setupScrollSpy();
+    if (!ioCallback) throw new Error('IntersectionObserver が生成されませんでした');
+
+    // 見えている第二条 → スクロールしない
+    ioCallback([{ isIntersecting: true, target: doc.getElementById('Mp-At_2') }]);
+    await new Promise(r => setTimeout(r, 300));
+    if (!link2.classList.contains('active-spy')) throw new Error('第二条がハイライトされませんでした');
+    if (scrolled.length !== 0) throw new Error(`目次欄に見えているリンクで不要なスクロールが起きました: ${scrolled.join(',')}`);
+
+    // 隠れた第一条 → スクロールする
+    ioCallback([
+      { isIntersecting: false, target: doc.getElementById('Mp-At_2') },
+      { isIntersecting: true, target: doc.getElementById('Mp-At_1') }
+    ]);
+    await new Promise(r => setTimeout(r, 300));
+    if (!link1.classList.contains('active-spy')) throw new Error('第一条がハイライトされませんでした');
+    if (scrolled.join(',') !== '1') {
+      throw new Error(`目次欄の上に隠れたリンクへ追従スクロールしませんでした: ${scrolled.join(',') || 'なし'}`);
+    }
+    ext.teardownScrollSpy();
+    return '目次欄の外（改正履歴欄の裏）に隠れたリンクは追従し、見えているリンクでは scrollIntoView しないことを確認';
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

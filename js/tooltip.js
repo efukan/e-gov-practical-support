@@ -557,15 +557,22 @@ window.egovExt = window.egovExt || {};
     window.addEventListener('scroll', (e) => {
       if (visibleTooltipCount === 0) return;
       const target = e.target;
-      if (target && target.nodeType === Node.ELEMENT_NODE) {
+      const isElement = target && target.nodeType === Node.ELEMENT_NODE;
+      if (isElement) {
         if (target.closest('.egov-ext-tip') || target.classList.contains('egov-ext-tip-scroll')) {
           return;
         }
       }
       instances.forEach(instance => {
-        if (instance.el.classList.contains('visible')) {
-          instance.hide(true);
+        if (!instance.el.classList.contains('visible')) return;
+        // 基準の語・リンクを含まない枠のスクロール（本文をスクロールした後に目次の欄が現在位置へ寄る動きなど）では閉じない。
+        // 閉じると、スクロールした直後に乗せたポップアップがすぐ消える
+        if (isElement) {
+          const anchor = instance.anchor;
+          const anchorNode = anchor && (anchor.nodeType === 1 ? anchor : anchor.anchorNode);
+          if (anchorNode && anchorNode.isConnected && !target.contains(anchorNode)) return;
         }
+        instance.hide(true);
       });
     }, { passive: true, capture: true });
 

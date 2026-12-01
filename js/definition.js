@@ -1786,6 +1786,10 @@ window.egovExt = window.egovExt || {};
     if (occ.anchor) return occ.anchor;
     occ.anchor = {
       nodeType: 0,
+      /** 語のテキストノード（ツールチップが、どの枠のスクロールで閉じるかを決めるのに使う） */
+      get anchorNode() {
+        return occ.pieces.length > 0 ? occ.pieces[0].node : null;
+      },
       get isConnected() {
         return occ.pieces.length > 0 && occ.pieces[0].node.isConnected;
       },

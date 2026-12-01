@@ -4560,6 +4560,24 @@ async function check(name, fn) {
     return `登録数 ${steps.join('→')}`;
   });
 
+  await check('ツールチップ: 基準の語を含まない枠（目次の欄など）がスクロールしても閉じず、本文の枠がスクロールしたら閉じる', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    const doc = window.document;
+    const tip = ext.createTooltip({ variant: 'definition', showDelay: 0 });
+    ext.bindHoverTooltip({ selector: '.no-such-anchor', tooltip: tip, resolveContent: () => null });
+    const anchorEl = doc.querySelector('#Mp-At_1-Pr_1 ._div_ParagraphSentence');
+    const content = doc.createElement('div'); content.textContent = '定義の説明';
+    ext.attachTooltip(tip);
+    tip.show(anchorEl, content, true);
+    if (!tip.el.classList.contains('visible')) throw new Error('前提: ツールチップが開いていません');
+    doc.querySelector('.sidebar').dispatchEvent(new window.Event('scroll'));
+    if (!tip.el.classList.contains('visible')) throw new Error('目次の欄のスクロールでツールチップが閉じました');
+    doc.querySelector('.LawBody').dispatchEvent(new window.Event('scroll'));
+    if (tip.el.classList.contains('visible')) throw new Error('本文の枠がスクロールしてもツールチップが閉じません');
+    tip.destroy();
+    return '目次の欄では閉じず、本文の枠で閉じる';
+  });
+
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {
     const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
     ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });

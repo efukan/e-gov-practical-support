@@ -4490,6 +4490,40 @@ async function check(name, fn) {
     }
   });
 
+  await check('Highlight の層: 高速レンダリング中は、描かれている条の範囲だけ登録し、描かれ始めたら付ける（印刷・オフでは全部）', async () => {
+    const art = (n) => `<div class="_div_Article Article" id="A${n}"><div class="_div_ParagraphSentence" id="S${n}">本文${n}の文</div></div>`;
+    const { window, ext } = await createTestEnv(`<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${art(1)}${art(2)}</div></div></body></html>`, { highlightApi: true });
+    const doc = window.document;
+    window.ContentVisibilityAutoStateChangeEvent = function() {};
+    doc.body.classList.add('egov-fastrender-enabled');
+    const rendered = { A1: true, A2: false };
+    ['A1', 'A2'].forEach(id => { doc.getElementById(id).checkVisibility = () => rendered[id]; });
+    ext.refreshTextHighlightGate();
+    const layer = ext.createTextHighlightLayer({ names: { 't-gate': 0 }, recompute() {} });
+    const rangeOf = (id) => { const t = doc.getElementById(id).firstChild; return new window.StaticRange({ startContainer: t, startOffset: 0, endContainer: t, endOffset: 2 }); };
+    await new Promise(r => setTimeout(r, 1200));
+    layer.setBlock(doc.getElementById('S1'), [['t-gate', rangeOf('S1')]]);
+    layer.setBlock(doc.getElementById('S2'), [['t-gate', rangeOf('S2')]]);
+    await new Promise(r => setTimeout(r, 450));
+    const size = () => window.CSS.highlights.get('t-gate').size;
+    const fire = (id, skipped) => {
+      const e = new window.Event('contentvisibilityautostatechange');
+      Object.defineProperty(e, 'skipped', { value: skipped });
+      rendered[id] = !skipped;
+      doc.getElementById(id).dispatchEvent(e);
+    };
+    const steps = [];
+    steps.push(size()); // 描かれている A1 だけ
+    fire('A2', false); steps.push(size()); // A2 が描かれ始めた
+    fire('A1', true); steps.push(size()); // A1 が描かれなくなった
+    window.dispatchEvent(new window.Event('beforeprint')); steps.push(size()); // 印刷中は全部
+    window.dispatchEvent(new window.Event('afterprint')); steps.push(size()); // 戻す
+    doc.body.classList.remove('egov-fastrender-enabled'); ext.refreshTextHighlightGate(); steps.push(size()); // 高速レンダリングをオフ
+    layer.clear();
+    if (steps.join(',') !== '1,2,1,2,1,2') throw new Error(`登録した範囲の数の移り変わりが想定外です: ${steps.join(',')}`);
+    return `登録数 ${steps.join('→')}`;
+  });
+
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {
     const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
     ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });

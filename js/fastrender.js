@@ -17,17 +17,10 @@ window.egovExt = window.egovExt || {};
 
 (function(ext) {
   /**
-   * 高速レンダリングを掛ける要素（style.css の「7. レンダリングの高速化」と同じ並び）
+   * 高速レンダリングを掛ける要素（utils.js で定義。style.css の「7. レンダリングの高速化」と同じ並び）
    * @type {string}
    */
-  const FASTRENDER_TARGET_SELECTOR = [
-    '._div_Article', '.Article', 'article.article',
-    '._div_SupplProvision', '.SupplProvision', 'section.supplprovision',
-    '.AppdxTable', '._div_AppdxTable', '.TableStruct', '._div_TableStruct',
-    '.AppdxFig', '._div_AppdxFig', '.AppdxNote', '._div_AppdxNote',
-    '.Preamble', '._div_Preamble', '.EnactStatement', '._div_EnactStatement'
-  ].join(', ');
-  ext.FASTRENDER_TARGET_SELECTOR = FASTRENDER_TARGET_SELECTOR;
+  const FASTRENDER_TARGET_SELECTOR = ext.FASTRENDER_TARGET_SELECTOR;
 
   /** 仮の高さを渡す CSS 変数（style.css で継承しない変数として登録してある） */
   const HEIGHT_VAR = '--egov-cv-h';

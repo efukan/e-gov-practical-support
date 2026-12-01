@@ -271,6 +271,9 @@ window.egovExt = window.egovExt || {};
         if (ext.clearFastRenderSizes) ext.clearFastRenderSizes();
       }
 
+      // 色の範囲（Highlight）は、高速レンダリングが効いている間は描かれている条の分だけ登録する。切り替えに合わせ直す
+      if (ext.refreshTextHighlightGate) ext.refreshTextHighlightGate();
+
       // 3. 強制リフローして高さを計算
       document.body.offsetHeight;
 

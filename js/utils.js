@@ -482,6 +482,110 @@ window.egovExt = window.egovExt || {};
     textHighlightObservedRoot = null;
   }
 
+  // ---------------------------------------------------------------------
+  // 描かれている条の範囲だけを Highlight に登録する
+  //
+  // Chrome は Highlight の範囲が多いほど、スクロールで新しい条が描かれるたびに重くなる
+  // （地方税法の約 10 万範囲で、スクロール中に 50ms を超えるフレームが 25 回前後。色を切るとほぼ 0 回）。
+  // 高速レンダリング（content-visibility:auto）が効いていると、画面外の条はそもそも描かれていないので、
+  // その範囲は登録しておかず、条が描かれ始めたとき（contentvisibilityautostatechange）に付ける。
+  // 範囲の計算は全部済ませて手元に持っておくので、付け外しは Highlight への出し入れだけで済む。
+  // 高速レンダリングがオフ・このイベントが無いブラウザ・印刷中は、全部登録する。
+  // ---------------------------------------------------------------------
+
+  /**
+   * 高速レンダリングを掛ける要素（style.css の「7. レンダリングの高速化」と同じ並び。js/fastrender.js も使う）
+   * @type {string}
+   */
+  ext.FASTRENDER_TARGET_SELECTOR = [
+    '._div_Article', '.Article', 'article.article',
+    '._div_SupplProvision', '.SupplProvision', 'section.supplprovision',
+    '.AppdxTable', '._div_AppdxTable', '.TableStruct', '._div_TableStruct',
+    '.AppdxFig', '._div_AppdxFig', '.AppdxNote', '._div_AppdxNote',
+    '.Preamble', '._div_Preamble', '.EnactStatement', '._div_EnactStatement'
+  ].join(', ');
+
+  /** 条（高速レンダリングの対象）→ いま描かれているか（イベントで更新。分からないときは checkVisibility で調べる） */
+  let renderedTargets = new WeakMap();
+  /** ブロック → それを含むいちばん内側の高速レンダリングの対象（無ければ null） */
+  let blockFastRenderTarget = new WeakMap();
+  let textHighlightPrinting = false;
+
+  /**
+   * 描かれている条の分だけ登録する扱いが働いているか
+   * @returns {boolean}
+   */
+  function renderGateActive() {
+    if (textHighlightPrinting) return false;
+    if (typeof window === 'undefined' || !('ContentVisibilityAutoStateChangeEvent' in window)) return false;
+    return Boolean(document.body && document.body.classList.contains('egov-fastrender-enabled'));
+  }
+
+  /**
+   * ブロックを含むいちばん内側の高速レンダリングの対象
+   * @param {Element} block
+   * @returns {Element|null}
+   */
+  function fastRenderTargetOf(block) {
+    let t = blockFastRenderTarget.get(block);
+    if (t === undefined || (t && !t.contains(block))) {
+      t = block.closest ? block.closest(ext.FASTRENDER_TARGET_SELECTOR) : null;
+      blockFastRenderTarget.set(block, t);
+    }
+    return t;
+  }
+
+  /**
+   * 条がいま描かれているか
+   * @param {Element} target
+   * @returns {boolean}
+   */
+  function isTargetRendered(target) {
+    let rendered = renderedTargets.get(target);
+    if (rendered === undefined) {
+      rendered = typeof target.checkVisibility !== 'function' || target.checkVisibility({ contentVisibilityAuto: true });
+      renderedTargets.set(target, rendered);
+    }
+    return rendered;
+  }
+
+  /**
+   * ブロックの範囲を Highlight に登録しておくべきか
+   * @param {Element} block
+   * @returns {boolean}
+   */
+  function shouldAttachBlock(block) {
+    if (!renderGateActive()) return true;
+    const target = fastRenderTargetOf(block);
+    return !target || isTargetRendered(target);
+  }
+
+  // 条が描かれ始めた・描かれなくなったら、その条（と中の条）のブロックの範囲を付け外しする
+  if (typeof document !== 'undefined' && document.addEventListener) {
+    document.addEventListener('contentvisibilityautostatechange', (e) => {
+      const target = e.target;
+      if (!target || target.nodeType !== 1 || textHighlightLayers.size === 0) return;
+      const affected = [target];
+      if (target.querySelectorAll) {
+        const inner = target.querySelectorAll(ext.FASTRENDER_TARGET_SELECTOR);
+        for (let i = 0; i < inner.length; i++) {
+          renderedTargets.delete(inner[i]);
+          affected.push(inner[i]);
+        }
+      }
+      renderedTargets.set(target, !e.skipped);
+      textHighlightLayers.forEach(layer => layer._reconcileTargets(affected));
+    }, true);
+  }
+
+  /**
+   * 高速レンダリングのオン・オフを切り替えた後に、登録する範囲を合わせ直す（content.js が呼ぶ）
+   */
+  ext.refreshTextHighlightGate = function() {
+    renderedTargets = new WeakMap();
+    textHighlightLayers.forEach(layer => layer._reconcileAll());
+  };
+
   /**
    * 本文の文字に色を付ける層を作る。
    * @param {Object} config
@@ -492,10 +596,12 @@ window.egovExt = window.egovExt || {};
    */
   ext.createTextHighlightLayer = function(config) {
     const names = config.names || {};
-    const blocks = new Map();   // block -> [[name, StaticRange], ...]（反映済み）
+    const blocks = new Map();   // block -> [[name, StaticRange], ...]（反映済み。Highlight に登録しているとは限らない）
+    const attached = new Set(); // Highlight に登録しているブロック（描かれている条のもの）
+    const blocksByTarget = new Map(); // 高速レンダリングの対象 -> その中のブロック
     const pending = new Map();  // block -> entries | null（未反映。null は削除）
     let highlights = null;      // name -> Highlight
-    let rangeCount = 0;
+    let rangeCount = 0;         // Highlight に登録している範囲の数
     let printing = false;
     const hideWhenPrinting = config.hideWhenPrinting || [];
 
@@ -510,12 +616,53 @@ window.egovExt = window.egovExt || {};
       });
     };
 
+    const addEntries = (entries) => {
+      for (let i = 0; i < entries.length; i++) {
+        const h = highlights[entries[i][0]];
+        if (h) h.add(entries[i][1]);
+      }
+      rangeCount += entries.length;
+    };
+
     const removeEntries = (entries) => {
       for (let i = 0; i < entries.length; i++) {
         const h = highlights && highlights[entries[i][0]];
         if (h) h.delete(entries[i][1]);
       }
       rangeCount -= entries.length;
+    };
+
+    const indexBlock = (block) => {
+      const t = fastRenderTargetOf(block);
+      if (!t) return;
+      let set = blocksByTarget.get(t);
+      if (!set) blocksByTarget.set(t, set = new Set());
+      set.add(block);
+    };
+
+    const unindexBlock = (block) => {
+      const t = blockFastRenderTarget.get(block);
+      if (!t) return;
+      const set = blocksByTarget.get(t);
+      if (set) {
+        set.delete(block);
+        if (set.size === 0) blocksByTarget.delete(t);
+      }
+    };
+
+    /** 1 ブロックの登録を、いまあるべき状態に合わせる */
+    const reconcileBlock = (block) => {
+      const entries = blocks.get(block);
+      if (!entries) return;
+      const want = shouldAttachBlock(block);
+      if (want && !attached.has(block)) {
+        register();
+        addEntries(entries);
+        attached.add(block);
+      } else if (!want && attached.has(block)) {
+        removeEntries(entries);
+        attached.delete(block);
+      }
     };
 
     const layer = {
@@ -546,6 +693,8 @@ window.egovExt = window.egovExt || {};
       clear() {
         pending.clear();
         blocks.clear();
+        attached.clear();
+        blocksByTarget.clear();
         rangeCount = 0;
         if (highlights) {
           Object.keys(highlights).forEach(name => {
@@ -561,6 +710,10 @@ window.egovExt = window.egovExt || {};
       _rangeCount() {
         return rangeCount;
       },
+      /** Highlight に登録している範囲の数（テスト・計測用） */
+      _attachedBlockCount() {
+        return attached.size;
+      },
       _recompute(block) {
         config.recompute(block);
       },
@@ -575,19 +728,35 @@ window.egovExt = window.egovExt || {};
         register();
         pending.forEach((entries, block) => {
           const old = blocks.get(block);
-          if (old) removeEntries(old);
+          if (old && attached.has(block)) removeEntries(old);
+          attached.delete(block);
           if (entries && block.isConnected) {
-            for (let i = 0; i < entries.length; i++) {
-              const h = highlights[entries[i][0]];
-              if (h) h.add(entries[i][1]);
-            }
-            rangeCount += entries.length;
             blocks.set(block, entries);
+            indexBlock(block);
+            // 画面に出ているあたりのブロックは、条が描かれたかの判定（読み込み直後はまだ）を待たずに登録する。
+            // 画面の外へ出て描かれなくなったら、そのイベントで外れる
+            if (shouldAttachBlock(block) || nearViewportBlocks.has(block)) {
+              addEntries(entries);
+              attached.add(block);
+            }
           } else {
             blocks.delete(block);
+            unindexBlock(block);
           }
         });
         pending.clear();
+      },
+      /** 条が描かれ始めた・描かれなくなったとき、その条のブロックの登録を合わせる */
+      _reconcileTargets(targets) {
+        if (blocks.size === 0) return;
+        for (let i = 0; i < targets.length; i++) {
+          const set = blocksByTarget.get(targets[i]);
+          if (set) set.forEach(reconcileBlock);
+        }
+      },
+      /** すべてのブロックの登録を合わせ直す */
+      _reconcileAll() {
+        blocks.forEach((entries, block) => reconcileBlock(block));
       },
       _setPrinting(on) {
         printing = on;
@@ -607,13 +776,17 @@ window.egovExt = window.egovExt || {};
     return layer;
   };
 
-  // 印刷するときは、薄字化など印刷に向かない色を外す（印刷用スタイルの span 方式と同じ見た目にする）
+  // 印刷するときは、薄字化など印刷に向かない色を外す（印刷用スタイルの span 方式と同じ見た目にする）。
+  // 印刷では画面外の条も描かれるので、描かれている条の分だけでなく全部の範囲を登録する
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('beforeprint', () => {
-      textHighlightLayers.forEach(layer => layer._setPrinting(true));
+      textHighlightPrinting = true;
+      textHighlightLayers.forEach(layer => { layer._setPrinting(true); layer._reconcileAll(); });
     });
     window.addEventListener('afterprint', () => {
-      textHighlightLayers.forEach(layer => layer._setPrinting(false));
+      textHighlightPrinting = false;
+      renderedTargets = new WeakMap();
+      textHighlightLayers.forEach(layer => { layer._setPrinting(false); layer._reconcileAll(); });
     });
   }
 

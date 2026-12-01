@@ -49,6 +49,7 @@
         "js/annotation_store.js",
         "js/annotations.js",
         "js/definition.js",
+        "js/fastrender.js",
         "js/content.js"
       ],
       "run_at": "document_end"

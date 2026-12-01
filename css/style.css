@@ -1070,8 +1070,16 @@ body.egov-fastrender-enabled .EnactStatement,
 body.egov-fastrender-enabled ._div_EnactStatement {
   /* 画面外にある条文・附則・別表ブロックのレイアウト計算と描画をスキップする */
   content-visibility: auto !important;
-  /* 描画前の仮の高さのみ指定し（幅は none で制約しない）、一度描画された後は実際の高さを記憶(auto)させる */
-  contain-intrinsic-size: auto none auto 350px !important;
+  /* 描画前の仮の高さのみ指定し（幅は none で制約しない）、一度描画された後は実際の高さを記憶(auto)させる。
+     仮の高さは js/fastrender.js が条ごとに文字数から見積もって --egov-cv-h で渡す（無ければ 350px） */
+  contain-intrinsic-size: auto none auto var(--egov-cv-h, 350px) !important;
+}
+
+/* 条ごとの仮の高さ。継承しない変数として登録し、値を変えても子孫のスタイルを計算し直させない */
+@property --egov-cv-h {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 350px;
 }
 
 @supports not (content-visibility: auto) {

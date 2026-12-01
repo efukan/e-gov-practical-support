@@ -4459,6 +4459,37 @@ async function check(name, fn) {
     return '定義箇所を光らせる';
   });
 
+  await check('高速レンダリング: 条ごとの仮の高さを、中の文・号の文字数から見積もって渡す（オフで外す）', async () => {
+    const body = (n, len) => `<div class="_div_Article Article" id="Mp-At_${n}"><div class="_div_ArticleTitle"><span>第${n}条</span></div>` +
+      `<div class="_div_Paragraph" id="Mp-At_${n}-Pr_1"><div class="_div_ParagraphSentence">${'あ'.repeat(len)}</div></div></div>`;
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${body(1, 30)}${body(2, 100)}${body(3, 400)}</div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    const doc = window.document;
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, fastrender: true });
+    doc.body.classList.add('egov-fastrender-enabled');
+    // jsdom にはレイアウトが無いので、本文の幅（640px）と文字の大きさ（16px・行の高さ 28px）を差し替える
+    const origWidth = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(window.HTMLElement.prototype, 'clientWidth', { configurable: true, get() { return 640; } });
+    const origGCS = window.getComputedStyle;
+    window.getComputedStyle = () => ({ fontSize: '16px', lineHeight: '28px' });
+    try {
+      const r = ext.estimateFastRenderSizes({ force: true });
+      if (!r || r.charsPerLine !== 40 || r.lineHeight !== 28) throw new Error(`測った字数・行の高さが想定外です: ${JSON.stringify(r)}`);
+      const h = (n) => doc.getElementById(`Mp-At_${n}`).style.getPropertyValue('--egov-cv-h');
+      // 条の見出し（「（用語）」など）の 1 行 + 「第N条」の 1 行 + 本文（30字→1行、100字→3行、400字→10行）
+      if (h(1) !== '84px' || h(2) !== '140px' || h(3) !== '336px') throw new Error(`仮の高さが想定外です: ${h(1)} ${h(2)} ${h(3)}`);
+      // 同じ法令・同じ条の数なら付け直さない
+      if (ext.estimateFastRenderSizes() !== null) throw new Error('付け済みなのに見積もり直しました');
+      ext.clearFastRenderSizes();
+      if (h(1) !== '') throw new Error('オフにしても仮の高さが残っています');
+      return '仮の高さ 84/140/336px';
+    } finally {
+      if (origWidth) Object.defineProperty(window.HTMLElement.prototype, 'clientWidth', origWidth);
+      else delete window.HTMLElement.prototype.clientWidth;
+      window.getComputedStyle = origGCS;
+    }
+  });
+
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {
     const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
     ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });

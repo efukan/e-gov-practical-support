@@ -268,6 +268,7 @@ window.egovExt = window.egovExt || {};
         document.body.classList.add('egov-fastrender-enabled');
       } else {
         document.body.classList.remove('egov-fastrender-enabled');
+        if (ext.clearFastRenderSizes) ext.clearFastRenderSizes();
       }
 
       // 3. 強制リフローして高さを計算
@@ -287,6 +288,7 @@ window.egovExt = window.egovExt || {};
     }
 
     if (ext.settings.newtab) enableNewTabLinks();
+    if (shouldFastRender && !wasFastRenderEnabled) scheduleFastRenderEstimate(true);
     
     // 監視が停止している場合は再開する
     if (!ext.globalDOMObserver) {
@@ -618,6 +620,33 @@ window.egovExt = window.egovExt || {};
     ext.log('shadow scan completed. hasShadowRoots:', ext.hasShadowRoots);
   }
 
+  let fastRenderEstimateQueued = false;
+  let fastRenderEstimateForce = false;
+
+  /**
+   * 高速レンダリングの条ごとの仮の高さを、次の描画の後に見積もる（js/fastrender.js）。
+   * 描画の後にするのは、画面に描かれた条の実寸で見積もりを補正するため
+   * @param {boolean} force - 同じ法令・同じ条の数でも付け直す
+   */
+  function scheduleFastRenderEstimate(force) {
+    if (!ext.estimateFastRenderSizes) return;
+    if (force) fastRenderEstimateForce = true;
+    if (fastRenderEstimateQueued) return;
+    fastRenderEstimateQueued = true;
+    const run = () => {
+      fastRenderEstimateQueued = false;
+      const forceNow = fastRenderEstimateForce;
+      fastRenderEstimateForce = false;
+      try {
+        if (ext.checkIfLawPage && ext.checkIfLawPage()) ext.estimateFastRenderSizes({ force: forceNow });
+      } catch (e) {
+        console.error("egov-ext: Error estimating fast render sizes:", e);
+      }
+    };
+    const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb) => setTimeout(cb, 16);
+    raf(() => setTimeout(run, 0));
+  }
+
   /**
    * 非条文ページ（検索結果一覧やトップページ等）に遷移した際、
    * すべての自作UI・ポップアップ・加工スタイルを完全に停止・破棄するクリーンアップ関数
@@ -938,6 +967,11 @@ window.egovExt = window.egovExt || {};
       };
     }
     
+    // 高速レンダリングの条ごとの仮の高さ（本文が描かれた後に、描かれた条の実寸で補正して付ける）
+    if (!skipTextTransforms && ext.settings.fastrender) {
+      scheduleFastRenderEstimate(lawChanged);
+    }
+
     // 非テキスト系設定の変更だけなら、変更された機能とクイックトグル表示だけを更新する（全機能の無駄な再走査を防止）
     const uiDiffOnly = skipTextTransforms && lastAppliedUiSettings && lastAppliedUiSettings.lawKey === currentLawKey;
     const uiChanged = (key) => !uiDiffOnly || lastAppliedUiSettings[key] !== !!ext.settings[key];

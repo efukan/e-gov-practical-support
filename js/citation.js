@@ -78,6 +78,33 @@ window.egovExt = window.egovExt || {};
   const fetchedObjectIds = new Set();
 
   /**
+   * 取得中の条文 ObjectId セット（本文の描き直しで enableCitations が続けて呼ばれても、同じ条文を二重に取りに行かない）
+   * @type {Set<string>}
+   */
+  const pendingObjectIds = new Set();
+
+  /**
+   * 法令ごとのリビジョン情報の取得中 Promise（キー: lawId）。
+   * e-Gov の内部APIは大きな法令ほど応答が遅い（地方税法で 4 秒前後）ため、本文の描画を待たずに先に取りに行き、
+   * 条文が描かれたらすぐ被引用の取得へ進めるようにする。
+   * @type {Map<string, Promise<{lawDataId: string, subRevision: *}|null>>}
+   */
+  const revisionInFlight = new Map();
+
+  /**
+   * 被引用データを1回の問い合わせで取る条文の数。条文が多い法令は分けて並行に取り、
+   * 取れた分から「引用」ボタンを出す（地方税法 3,945 条を一括で取ると 5〜6 秒、分けると 3 秒前後）
+   * @type {number}
+   */
+  const INYO_BATCH_SIZE = 500;
+
+  /**
+   * 被引用データの問い合わせを同時に走らせる上限（e-Gov のサーバーへの負荷を抑える）
+   * @type {number}
+   */
+  const INYO_MAX_PARALLEL = 4;
+
+  /**
    * 現在ホバー中の引用リンク要素
    * @type {HTMLElement|null}
    */
@@ -92,8 +119,10 @@ window.egovExt = window.egovExt || {};
 
   /**
    * 共通の初期化・適用関数
+   * @param {{prefetchOnly?: boolean}} [options] - prefetchOnly=true のときは問い合わせを始めるだけで、
+   *   取得済みのデータによるボタンの挿入をその場（同期）では行わない（content.js が本文を書き換えている最中に呼ぶため）
    */
-  ext.enableCitations = async function() {
+  ext.enableCitations = async function(options = {}) {
     if (!ext.settings.global || !ext.settings.citation) {
       ext.disableCitations();
       return;
@@ -113,42 +142,48 @@ window.egovExt = window.egovExt || {};
       currentLawId = lawId;
       ext.citationMap.clear();
       fetchedObjectIds.clear();
+      pendingObjectIds.clear();
     }
 
     const gen = citationGeneration;
+    const isStale = () => gen !== citationGeneration || currentLawId !== lawId || !ext.settings.global || !ext.settings.citation;
 
     try {
-      // 1. DOMから全条文のObjectIdを収集し、未取得の条文IDのみを抽出する
+      // 0. 本文がまだ描かれていなくても、リビジョン情報だけは先に取りに行く（応答が遅いため）
+      getRevisionInfo(lawId).catch(() => {});
+
+      // 1. DOMから全条文のObjectIdを収集し、未取得（かつ取得中でない）の条文IDのみを抽出する
       const objectIds = collectArticleObjectIds();
       if (objectIds.length === 0) return;
 
-      const unfetchedIds = objectIds.filter(id => !fetchedObjectIds.has(id));
+      const unfetchedIds = objectIds.filter(id => !fetchedObjectIds.has(id) && !pendingObjectIds.has(id));
       if (unfetchedIds.length === 0) {
-        if (ext.citationMap.size > 0) {
+        if (!(options && options.prefetchOnly) && ext.citationMap.size > 0) {
           insertCitationButtons();
         }
         return;
       }
 
-      // 2. 内部APIを叩いて未取得条文のデータを一括取得する
-      const inyoDataList = await fetchInyoData(lawId, unfetchedIds);
-      if (gen !== citationGeneration || currentLawId !== lawId || !ext.settings.global || !ext.settings.citation) {
-        return;
-      }
-      if (inyoDataList) {
-        unfetchedIds.forEach(id => fetchedObjectIds.add(id));
-        // 3. キャッシュに登録する
-        for (let i = 0; i < inyoDataList.length; i++) {
-          const item = inyoDataList[i];
-          if (item.selText && item.inyo_list && item.inyo_list.length > 0) {
-            ext.citationMap.set(item.selText, item.inyo_list);
+      // 2. 内部APIを叩いて未取得条文のデータを取得する。条文が多ければ分けて並行に取り、取れた分からボタンを出す
+      unfetchedIds.forEach(id => pendingObjectIds.add(id));
+      try {
+        await fetchInyoData(lawId, unfetchedIds, (batchIds, inyoDataList) => {
+          if (isStale()) return;
+          batchIds.forEach(id => fetchedObjectIds.add(id));
+          // 3. キャッシュに登録する
+          for (let i = 0; i < inyoDataList.length; i++) {
+            const item = inyoDataList[i];
+            if (item.selText && item.inyo_list && item.inyo_list.length > 0) {
+              ext.citationMap.set(item.selText, item.inyo_list);
+            }
           }
-        }
-      }
-
-      // 4. データが存在する条文にのみ「被引用」ボタンを挿入する
-      if (ext.citationMap.size > 0) {
-        insertCitationButtons();
+          // 4. データが存在する条文にのみ「被引用」ボタンを挿入する
+          if (ext.citationMap.size > 0) {
+            insertCitationButtons();
+          }
+        });
+      } finally {
+        if (!isStale()) unfetchedIds.forEach(id => pendingObjectIds.delete(id));
       }
     } catch (e) {
       console.error("egov-ext: Error enabling citations:", e);
@@ -194,6 +229,7 @@ window.egovExt = window.egovExt || {};
       inFlightFetches.clear();
     }
     fetchedObjectIds.clear();
+    pendingObjectIds.clear();
     activePreviewLink = null;
     currentLawId = null;
   };
@@ -218,71 +254,117 @@ window.egovExt = window.egovExt || {};
   }
 
   /**
-   * e-Govの内部APIを叩いて、被引用データを一括取得する非同期関数
+   * 法令のリビジョン情報（被引用データの問い合わせに使う）を返す。取得済みならキャッシュ、取得中なら同じ Promise を返す
    * @param {string} lawId - 法令ID
-   * @param {Array<string>} objectIds - 収集したObjectIdの配列
-   * @returns {Promise<Array>} 被引用データの配列
+   * @returns {Promise<{lawDataId: string, subRevision: *}|null>}
    */
-  async function fetchInyoData(lawId, objectIds) {
-    try {
-      let revInfo = ext.citationRevisionCache.get(lawId);
-      if (!revInfo) {
-        // API 1: revision情報の取得（同一法令IDではキャッシュして2回目以降の通信を省略）
-        const revRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectLawRevisionData.json', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json, text/plain, */*'
-          },
-          body: JSON.stringify({ law_id: lawId })
-        });
-        if (!revRes.ok) throw new Error(`SelectLawRevisionData failed with status ${revRes.status}`);
-        const revData = await revRes.json();
-        
-        const revisionList = revData && revData.result && (revData.result.revision_list || revData.result.Amendment_History);
-        if (!revisionList || revisionList.length === 0) {
-          return null;
-        }
+  function getRevisionInfo(lawId) {
+    const cached = ext.citationRevisionCache.get(lawId);
+    if (cached) return Promise.resolve(cached);
+    const inFlight = revisionInFlight.get(lawId);
+    if (inFlight) return inFlight;
 
-        // 現在施行されているリビジョンを取得 (無ければ最初の要素を使用)
-        const currentRevision = revisionList.find(r => r.IsCurrentEnforcement || r.isCurrentEnforcement) || revisionList[0];
-        revInfo = {
-          lawDataId: currentRevision.law_data_id || currentRevision.LawDataId,
-          subRevision: currentRevision.subRevision || currentRevision.SubRevision
-        };
-        ext.citationRevisionCache.set(lawId, revInfo);
-      }
-
-      const { lawDataId, subRevision } = revInfo;
-
-      // 日付の取得 (YYYY/MM/DD形式)
-      const date = new Date();
-      const occasion = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
-
-      // API 2: 被引用データの一括取得
-      const inyoRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectInyoLawData.json', {
+    const p = (async () => {
+      const revRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectLawRevisionData.json', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json, text/plain, */*'
         },
-        body: JSON.stringify({
-          law_data_id: lawDataId,
-          subRevision: subRevision,
-          occasion: occasion,
-          selTextList: objectIds
-        })
+        body: JSON.stringify({ law_id: lawId })
       });
-      if (!inyoRes.ok) throw new Error(`SelectInyoLawData failed with status ${inyoRes.status}`);
-      const inyoData = await inyoRes.json();
+      if (!revRes.ok) throw new Error(`SelectLawRevisionData failed with status ${revRes.status}`);
+      const revData = await revRes.json();
 
-      if (inyoData && inyoData.result && inyoData.result.success) {
-        return inyoData.result.inyo_data || [];
+      const revisionList = revData && revData.result && (revData.result.revision_list || revData.result.Amendment_History);
+      if (!revisionList || revisionList.length === 0) {
+        return null;
       }
+
+      // 現在施行されているリビジョンを取得 (無ければ最初の要素を使用)
+      const currentRevision = revisionList.find(r => r.IsCurrentEnforcement || r.isCurrentEnforcement) || revisionList[0];
+      const revInfo = {
+        lawDataId: currentRevision.law_data_id || currentRevision.LawDataId,
+        subRevision: currentRevision.subRevision || currentRevision.SubRevision
+      };
+      ext.citationRevisionCache.set(lawId, revInfo);
+      return revInfo;
+    })();
+    revisionInFlight.set(lawId, p);
+    // 失敗したら次の呼び出しで取り直せるよう、取得中の印は終わったら外す（成功分はキャッシュに残る）
+    p.then(() => revisionInFlight.delete(lawId), () => revisionInFlight.delete(lawId));
+    return p;
+  }
+
+  /**
+   * e-Govの内部APIを叩いて、被引用データを取得する非同期関数。
+   * 条文が INYO_BATCH_SIZE を超えるときは分けて最大 INYO_MAX_PARALLEL 本ずつ並行に問い合わせ、
+   * 取れた組から onBatch に渡す（文書の先頭側の組から順に問い合わせる）。
+   * @param {string} lawId - 法令ID
+   * @param {Array<string>} objectIds - 収集したObjectIdの配列
+   * @param {(batchIds: string[], inyoDataList: Array) => void} onBatch - 1組取れるたびに呼ばれる
+   * @returns {Promise<void>}
+   */
+  async function fetchInyoData(lawId, objectIds, onBatch) {
+    let revInfo;
+    try {
+      revInfo = await getRevisionInfo(lawId);
     } catch (e) {
       console.error("egov-ext: Failed to fetch inyo data:", e);
+      return;
     }
-    return null;
+    if (!revInfo) return;
+
+    const { lawDataId, subRevision } = revInfo;
+
+    // 日付の取得 (YYYY/MM/DD形式)
+    const date = new Date();
+    const occasion = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+
+    const batches = [];
+    for (let i = 0; i < objectIds.length; i += INYO_BATCH_SIZE) {
+      batches.push(objectIds.slice(i, i + INYO_BATCH_SIZE));
+    }
+
+    const fetchBatch = async (batchIds) => {
+      try {
+        // API 2: 被引用データの取得
+        const inyoRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectInyoLawData.json', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json, text/plain, */*'
+          },
+          body: JSON.stringify({
+            law_data_id: lawDataId,
+            subRevision: subRevision,
+            occasion: occasion,
+            selTextList: batchIds
+          })
+        });
+        if (!inyoRes.ok) throw new Error(`SelectInyoLawData failed with status ${inyoRes.status}`);
+        const inyoData = await inyoRes.json();
+
+        if (inyoData && inyoData.result && inyoData.result.success) {
+          onBatch(batchIds, inyoData.result.inyo_data || []);
+        }
+      } catch (e) {
+        console.error("egov-ext: Failed to fetch inyo data:", e);
+      }
+    };
+
+    let next = 0;
+    const worker = async () => {
+      while (next < batches.length) {
+        const batch = batches[next++];
+        await fetchBatch(batch);
+      }
+    };
+    const workers = [];
+    for (let w = 0; w < Math.min(INYO_MAX_PARALLEL, batches.length); w++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
   }
 
   let citationBtnTemplate = null;

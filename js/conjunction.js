@@ -105,7 +105,7 @@ window.egovExt = window.egovExt || {};
 
         const text = node.nodeValue;
         CONJUNCTION_SPLIT_REGEX.lastIndex = 0;
-        const frag = document.createDocumentFragment();
+        const frag = ext.createDetachedFragment();
         let lastIdx = 0;
         let match;
 
@@ -149,7 +149,7 @@ window.egovExt = window.egovExt || {};
         processConjunction(blocks[i]);
       }
     } else {
-      ext.runTaskInChunks('conjunction', blocks, processConjunction, 150);
+      ext.runTaskInChunks('conjunction', blocks, processConjunction, 150, null, { viewportFirst: true });
     }
   };
 

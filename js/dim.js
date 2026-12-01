@@ -139,7 +139,7 @@ window.egovExt = window.egovExt || {};
         if (!text) continue;
 
         // フラグメント（仮想のDOMコンテナ）を作成
-        const frag = document.createDocumentFragment();
+        const frag = ext.createDetachedFragment();
         let segStart = 0;
         let hasSplit = false;
         
@@ -212,7 +212,7 @@ window.egovExt = window.egovExt || {};
     if (targetContainer) {
       blocks.forEach(processDim);
     } else {
-      ext.runTaskInChunks('dim', blocks, processDim, 150);
+      ext.runTaskInChunks('dim', blocks, processDim, 150, null, { viewportFirst: true });
     }
   };
 

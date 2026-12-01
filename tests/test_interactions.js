@@ -3891,6 +3891,143 @@ async function check(name, fn) {
     return 'ジャンプ先の短い条を光らせ、隣の条への移動もスクロール静止後に反映されることを確認';
   });
 
+  // ==========================================
+  // 大きな法令の初回表示を速くする仕組み
+  // ==========================================
+  console.log('\n--- 大きな法令の初回表示（画面内優先・フラグメント・被引用の分割取得） ---');
+
+  await check('runTaskInChunks viewportFirst: 画面に出ているブロックから処理を始め、全件を1回ずつ処理して完了する', async () => {
+    const blocksHtml = Array.from({ length: 600 }, (_, i) => `<div class="_div_ParagraphSentence" id="b${i}">本文${i}</div>`).join('');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><section id="revision"><div class="LawBody">${blocksHtml}</div></section></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    const doc = window.document;
+    const items = Array.from(doc.querySelectorAll('._div_ParagraphSentence'));
+    const sec = doc.getElementById('revision');
+    sec.getBoundingClientRect = () => ({ top: 100, bottom: 800, left: 300, right: 1300, width: 1000, height: 700, x: 300, y: 100 });
+    ext.getLawScrollContainer = () => sec;
+    // 画面の点には 300 番目のブロック（の中の文字）がある
+    doc.elementFromPoint = () => items[300].firstChild.nodeType === 1 ? items[300].firstChild : items[300];
+
+    const order = [];
+    await new Promise((resolve) => {
+      ext.runTaskInChunks('viewportFirstTest', items, (el) => { order.push(items.indexOf(el)); }, 50, resolve, { viewportFirst: true });
+    });
+    if (order.length !== items.length) throw new Error(`処理件数が ${order.length} 件（期待 ${items.length} 件）`);
+    if (new Set(order).size !== items.length) throw new Error('同じブロックを2回以上処理しました');
+    if (order[0] !== 294) throw new Error(`最初に処理したのが ${order[0]} 番目（期待: 画面の 300 番目の少し上の 294 番目）`);
+    // 画面から下を終えたら、文書の頭へ戻って残りを処理する
+    if (order[600 - 294] !== 0) throw new Error(`画面から下を終えた後に頭へ戻っていません: ${order[600 - 294]}`);
+    return `最初=${order[0]}、下を終えた後=${order[600 - 294]}、全 ${order.length} 件を1回ずつ`;
+  });
+
+  await check('runTaskInChunks viewportFirst: 画面の位置が分からないときや件数が少ないときは文書順のまま処理する', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    const doc = window.document;
+    const host = doc.querySelector('.LawBody');
+    const extra = Array.from({ length: 500 }, (_, i) => { const d = doc.createElement('div'); d.textContent = String(i); host.appendChild(d); return d; });
+    doc.elementFromPoint = () => null;
+    const order = [];
+    await new Promise((resolve) => {
+      ext.runTaskInChunks('viewportFirstFallback', extra, (el) => { order.push(extra.indexOf(el)); }, 50, resolve, { viewportFirst: true });
+    });
+    const inOrder = order.every((v, i) => v === i);
+    if (!inOrder || order.length !== 500) throw new Error('画面の位置が分からないのに文書順で処理されませんでした');
+    const small = extra.slice(0, 10);
+    doc.elementFromPoint = () => small[5];
+    const order2 = [];
+    await new Promise((resolve) => {
+      ext.runTaskInChunks('viewportFirstSmall', small, (el) => { order2.push(small.indexOf(el)); }, 50, resolve, { viewportFirst: true });
+    });
+    if (order2.join(',') !== '0,1,2,3,4,5,6,7,8,9') throw new Error(`少ない件数で順番が変わりました: ${order2.join(',')}`);
+    return '位置不明・少数件では文書順';
+  });
+
+  await check('createDetachedFragment: 画面の文書の外にあるフラグメントで、本文へ入れた要素は画面の文書のものになる', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    const doc = window.document;
+    const frag = ext.createDetachedFragment();
+    if (frag.ownerDocument === doc) throw new Error('フラグメントが画面の文書の上に作られています');
+    const span = doc.createElement('span');
+    span.className = 'egov-ext-dimmed-text';
+    span.textContent = '（括弧）';
+    frag.appendChild(doc.createTextNode('前'));
+    frag.appendChild(span);
+    const target = doc.createElement('div');
+    doc.querySelector('.LawBody').appendChild(target);
+    const textNode = doc.createTextNode('置き換える前の文');
+    target.appendChild(textNode);
+    target.replaceChild(frag, textNode);
+    const inserted = target.querySelector('.egov-ext-dimmed-text');
+    if (!inserted || inserted.ownerDocument !== doc) throw new Error('本文へ入れた span が画面の文書に属していません');
+    if (!(inserted instanceof window.HTMLSpanElement)) throw new Error('本文へ入れた span が HTMLSpanElement ではありません');
+    if (target.textContent !== '前（括弧）') throw new Error(`置き換え後の本文が想定外です: ${target.textContent}`);
+    return 'フラグメントは別文書、挿入後の要素は画面の文書';
+  });
+
+  await check('被引用: 条文が多い法令は分けて問い合わせ、続けて呼ばれても同じ条文を二重に取りに行かない', async () => {
+    const articles = Array.from({ length: 1201 }, (_, i) => `<div class="_div_Article" id="Mp-At_${i + 1}"><div class="_div_ArticleTitle"><span>第${i + 1}条</span></div></div>`).join('');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">${articles}</div></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    ext.disableCitations();
+    ext.citationRevisionCache.clear();
+
+    let revFetchCount = 0;
+    const batches = [];
+    window.fetch = async (url, opts) => {
+      if (url.includes('SelectLawRevisionData')) {
+        revFetchCount++;
+        await new Promise(r => setTimeout(r, 5));
+        return { ok: true, json: async () => ({ result: { revision_list: [{ law_data_id: 'x_01', subRevision: '0', IsCurrentEnforcement: true }] } }) };
+      }
+      if (url.includes('SelectInyoLawData')) {
+        const body = JSON.parse(opts.body);
+        batches.push(body.selTextList.length);
+        await new Promise(r => setTimeout(r, 5));
+        return {
+          ok: true,
+          json: async () => ({ result: { success: true, inyo_data: body.selTextList.map(id => ({ selText: id, inyo_list: [{ law_id: '140AC0000000045', law_name: '刑法', path: '第十条', url: '/law/140AC0000000045#Mp-At_10' }] })) } })
+        };
+      }
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+
+    // content.js の先行呼び出し（prefetchOnly）と、その後の通常の呼び出しが重なるケース
+    await Promise.all([ext.enableCitations({ prefetchOnly: true }), ext.enableCitations()]);
+    if (revFetchCount !== 1) throw new Error(`リビジョンAPIを ${revFetchCount} 回呼びました（期待 1 回）`);
+    const total = batches.reduce((a, b) => a + b, 0);
+    if (total !== 1201) throw new Error(`被引用APIで問い合わせた条文数が ${total}（期待 1201、二重取得なし）`);
+    if (batches.length !== 3 || batches.some(n => n > 500)) throw new Error(`問い合わせの分け方が想定外です: ${batches.join(',')}`);
+    const btns = window.document.querySelectorAll('.egov-ext-citation-btn').length;
+    if (btns !== 1201) throw new Error(`引用ボタンが ${btns} 個（期待 1201 個）`);
+    return `分割 ${batches.join('+')}、リビジョン ${revFetchCount} 回、ボタン ${btns} 個`;
+  });
+
+  await check('被引用: 条文が描かれる前でも、リビジョン情報の取得だけは先に始める', async () => {
+    const { window, ext } = await createTestEnv('<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody"></div></div></body></html>');
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    ext.disableCitations();
+    ext.citationRevisionCache.clear();
+    let revFetchCount = 0;
+    let inyoCount = 0;
+    window.fetch = async (url) => {
+      if (url.includes('SelectLawRevisionData')) {
+        revFetchCount++;
+        return { ok: true, json: async () => ({ result: { revision_list: [{ law_data_id: 'x_01', subRevision: '0', IsCurrentEnforcement: true }] } }) };
+      }
+      if (url.includes('SelectInyoLawData')) inyoCount++;
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+    await ext.enableCitations({ prefetchOnly: true });
+    await new Promise(r => setTimeout(r, 10));
+    if (revFetchCount !== 1) throw new Error(`本文が無い段階でリビジョン情報を取りに行っていません（${revFetchCount} 回）`);
+    if (inyoCount !== 0) throw new Error('条文が無いのに被引用APIを呼びました');
+    if (!ext.citationRevisionCache.get('415AC0000000057')) throw new Error('取得したリビジョン情報がキャッシュされていません');
+    return 'リビジョン情報を先読みしてキャッシュ';
+  });
+
   console.log('\n==========================================');
   if (failures === 0) {
     console.log('🎉 全ての相互作用・順序・重複検証テストに成功しました！');

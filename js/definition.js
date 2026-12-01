@@ -1965,7 +1965,7 @@ window.egovExt = window.egovExt || {};
         if (cellDef) {
           const m = text.match(/^([\s　]*)([\s\S]*?)([\s　]*)$/);
           if (!m || !m[2]) return;
-          const frag = document.createDocumentFragment();
+          const frag = ext.createDetachedFragment();
           if (m[1]) frag.appendChild(document.createTextNode(m[1]));
           frag.appendChild(makeDeclSpan(m[2], cellDef));
           if (m[3]) frag.appendChild(document.createTextNode(m[3]));
@@ -1982,7 +1982,7 @@ window.egovExt = window.egovExt || {};
           const a = Math.max(range.start, nodeStart) - nodeStart;
           const b = Math.min(range.end, nodeEnd) - nodeStart;
           if (b <= a) continue;
-          if (!frag) frag = document.createDocumentFragment();
+          if (!frag) frag = ext.createDetachedFragment();
           if (a > last) frag.appendChild(document.createTextNode(text.substring(last, a)));
           const piece = text.substring(a, b);
           if (range.kind === 'decl') {
@@ -2021,11 +2021,14 @@ window.egovExt = window.egovExt || {};
       blocks.forEach(processHighlight);
       setupDefinitionTooltipEvents();
     } else {
+      // ポップアップは印を付けた語から順に使えるよう、全文を終える前に用意しておく
+      // （地方税法などでは全文に印を付け終わるまで数秒かかる）
+      setupDefinitionTooltipEvents();
       ext.runTaskInChunks('definitionHighlight', blocks, processHighlight, 100, (state) => {
         if (state.cancelled) return;
         ext.log('highlighting complete. Highlighted occurrences (async):', highlightedCount);
         setupDefinitionTooltipEvents();
-      });
+      }, { viewportFirst: true });
     }
   };
 

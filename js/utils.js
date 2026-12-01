@@ -285,6 +285,29 @@ window.egovExt = window.egovExt || {};
   };
 
   /**
+   * 本文の書き換えに使う DocumentFragment を、画面に出していない作業用の文書の上に作る。
+   *
+   * Chrome はアクセシビリティ機能が働いているとき（macOS で入力メソッド・パスワード管理・
+   * ウィンドウ管理などのアプリがアクセシビリティ API を使うと自動で働く）、画面の文書に
+   * 要素が入るたびに重い処理（地方税法の大きさで 1 要素あたり約 30µs）を挟む。
+   * 画面の文書で作った DocumentFragment に span を入れると、そこで 1 回、本文へ移すときに
+   * もう 1 回払うことになるため、フラグメントだけ別の文書に置いて本文へ入る 1 回だけにする。
+   * （span などの要素そのものは、これまでどおり document.createElement で作ってよい）
+   * @returns {DocumentFragment}
+   */
+  let fragmentBuilderDoc = null;
+  ext.createDetachedFragment = function() {
+    if (!fragmentBuilderDoc) {
+      try {
+        fragmentBuilderDoc = document.implementation.createHTMLDocument('');
+      } catch (e) {
+        fragmentBuilderDoc = document;
+      }
+    }
+    return fragmentBuilderDoc.createDocumentFragment();
+  };
+
+  /**
    * 指定ノードの子孫要素数を数える。ただし limit に達した時点で打ち切る。
    * querySelectorAll('*').length と違い、巨大なサブツリーでも全要素を列挙しない。
    * @param {Node} node - 起点ノード
@@ -622,13 +645,143 @@ window.egovExt = window.egovExt || {};
   }
 
   /**
+   * viewportFirst で順番を組み替えるのは、この件数を超える大きな法令のときだけ（小さい法令は頭から一気に終わる）
+   * @type {number}
+   */
+  const VIEWPORT_FIRST_MIN_ITEMS = 400;
+
+  /**
+   * 画面の上端より少し上から始める件数（見出しのすぐ下の段落なども先に済ませる）
+   * @type {number}
+   */
+  const VIEWPORT_FIRST_LEAD_ITEMS = 6;
+
+  /**
+   * スクロール中に処理の起点を求め直す間隔の下限（ミリ秒）。求め直しは位置の読み取り（レイアウト）を伴う
+   * @type {number}
+   */
+  const VIEWPORT_REFOCUS_INTERVAL_MS = 150;
+
+  /**
+   * 文書順の本文ブロック items を「いま画面に出ているあたり → その下 → 文書の頭から残り」の順に取り出す。
+   * 地方税法のように加工に数秒かかる法令で、条項付きの URL で途中に着地したときやスクロールした先が、
+   * 頭からの処理を待たずにすぐ加工されるようにする。どの順で取り出しても、全件を1回ずつ処理する。
+   * @param {ArrayLike<Element>} items
+   * @param {() => number} getNow
+   * @returns {{takeNext: () => number, refocusIfNeeded: () => void, dispose: () => void}}
+   */
+  function createViewportFirstOrder(items, getNow) {
+    const n = items.length;
+    const done = new Uint8Array(n);
+    let cursor = 0;
+    let low = 0;
+    let dirty = true;
+    let lastRefocusAt = -Infinity;
+
+    const onScroll = () => { dirty = true; };
+    const listenerOptions = { capture: true, passive: true };
+    let listening = false;
+    try {
+      window.addEventListener('scroll', onScroll, listenerOptions);
+      listening = true;
+    } catch (e) {}
+
+    /**
+     * 文書順の items の中で、el と同じ位置か el より後ろにある最初の要素の番号（el の祖先なら el の中の最初の要素）
+     * @param {Node} el
+     * @returns {number}
+     */
+    const lowerBoundByDocumentOrder = (el) => {
+      let lo = 0;
+      let hi = n;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const it = items[mid];
+        if (it === el || it.contains(el)) return mid;
+        const pos = it.compareDocumentPosition(el);
+        if (pos & Node.DOCUMENT_POSITION_DISCONNECTED) return -1;
+        if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    };
+
+    // いま見えている本文の位置を、画面上の点にある要素から求める。
+    // 位置（getBoundingClientRect）による二分探索は、折り畳まれた改正附則などの非表示ブロックが多いと外れるため使わない
+    const refocus = () => {
+      dirty = false;
+      lastRefocusAt = getNow();
+      if (typeof document.elementFromPoint !== 'function') return;
+      const container = ext.getLawContainer ? ext.getLawContainer() : null;
+      if (!container || !container.getBoundingClientRect) return;
+      // 本文の枠（左の改正履歴・目次の欄を含まない、スクロールしている枠）の中に点を置く
+      const scroller = ext.getLawScrollContainer ? ext.getLawScrollContainer() : null;
+      const useScroller = scroller && scroller.getBoundingClientRect &&
+        !(ext.isDocumentScroller && ext.isDocumentScroller(scroller));
+      const rect = (useScroller ? scroller : container).getBoundingClientRect();
+      const viewH = window.innerHeight || document.documentElement.clientHeight || 0;
+      const left = Math.max(rect.left, 0);
+      const right = Math.min(rect.right, window.innerWidth || rect.right);
+      if (right <= left || viewH <= 0) return;
+      const x = left + Math.min((right - left) / 2, 240);
+      const top = Math.max(rect.top, 0);
+      for (const ratio of [0.2, 0.5, 0.8]) {
+        const y = top + (viewH - top) * ratio;
+        let el = null;
+        try {
+          el = document.elementFromPoint(x, y);
+        } catch (e) {
+          return;
+        }
+        if (!el || !container.contains(el)) continue;
+        const idx = lowerBoundByDocumentOrder(el);
+        if (idx < 0 || idx >= n) continue;
+        cursor = Math.max(0, idx - VIEWPORT_FIRST_LEAD_ITEMS);
+        return;
+      }
+    };
+
+    return {
+      takeNext() {
+        let c = cursor;
+        while (c < n && done[c]) c++;
+        if (c >= n) {
+          // 画面から下を終えたら、文書の頭から残りを拾う
+          while (low < n && done[low]) low++;
+          c = low;
+        }
+        done[c] = 1;
+        cursor = c + 1;
+        return c;
+      },
+      refocusIfNeeded() {
+        if (!dirty) return;
+        if (getNow() - lastRefocusAt < VIEWPORT_REFOCUS_INTERVAL_MS) return;
+        refocus();
+      },
+      dispose() {
+        if (!listening) return;
+        listening = false;
+        try {
+          window.removeEventListener('scroll', onScroll, listenerOptions);
+        } catch (e) {}
+      }
+    };
+  }
+
+  /**
    * 要素配列を指定サイズのチャンクに分割し、非同期かつ非ブロッキングで処理を実行する
    * @param {string} taskName - タスク識別名
    * @param {Array<HTMLElement>} items - 処理対象の要素配列
    * @param {Function} processFunc - 各要素に適用する個別処理関数
    * @param {number} chunkSize - 1チャンク内の処理要素数
    * @param {Function|null} onComplete - 完了時のコールバック
-   * @param {{readOnly?: boolean}|null} [options=null] - readOnly=true のとき MutationObserver の着脱を省略
+   * @param {{readOnly?: boolean, viewportFirst?: boolean}|null} [options=null]
+   *   readOnly=true のとき MutationObserver の着脱を省略。
+   *   viewportFirst=true のとき、画面に出ているあたりの要素から先に処理する（items は文書順の本文ブロックであること）
    * @returns {Object} キャンセル検知用の状態オブジェクト
    */
   ext.runTaskInChunks = function(taskName, items, processFunc, chunkSize = 150, onComplete = null, options = null) {
@@ -642,7 +795,14 @@ window.egovExt = window.egovExt || {};
 
     const getNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
+    // 処理済みの件数（viewportFirst のときは処理する順番が items の順と異なる）
     let index = 0;
+    const order = (options && options.viewportFirst && items.length > VIEWPORT_FIRST_MIN_ITEMS)
+      ? createViewportFirstOrder(items, getNow)
+      : null;
+    const finishOrder = () => {
+      if (order) order.dispose();
+    };
     function scheduleNextChunk() {
       const scheduleNext = () => runNextChunk(false);
       if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
@@ -660,10 +820,14 @@ window.egovExt = window.egovExt || {};
 
     function runNextChunk(isFirst = false) {
       if (state.cancelled) {
+        finishOrder();
         state.resolveDone();
         if (onComplete) onComplete(state);
         return;
       }
+
+      // 画面がスクロールされていたら、いま見えているあたりから処理を続ける
+      if (order) order.refocusIfNeeded();
 
       const enforceBudgetInFirstChunk = items.length > chunkSize;
       const now = getNow();
@@ -687,7 +851,7 @@ window.egovExt = window.egovExt || {};
           const end = Math.min(index + chunkSize, items.length);
           let i = index;
           for (; i < end; i++) {
-            processFunc(items[i]);
+            processFunc(items[order ? order.takeNext() : i]);
             if (state.cancelled) {
               i++;
               break;
@@ -704,6 +868,7 @@ window.egovExt = window.egovExt || {};
           ext.activeTasks[taskName] = null;
         }
         state.cancelled = true;
+        finishOrder();
         state.resolveDone();
         throw err;
       } finally {
@@ -719,6 +884,7 @@ window.egovExt = window.egovExt || {};
         if (ext.activeTasks[taskName] === state) {
           ext.activeTasks[taskName] = null;
         }
+        finishOrder();
         state.resolveDone();
         if (onComplete) onComplete(state);
       }

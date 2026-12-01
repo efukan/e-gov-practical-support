@@ -788,6 +788,16 @@ window.egovExt = window.egovExt || {};
       }
     }
 
+    // 被引用は e-Gov への問い合わせの待ちが長い（大きな法令で数秒）ので、本文の加工や定義語の抽出を待たずに始める。
+    // 後の「被引用（引用元）表示機能」でもう一度呼ばれても、取得中・取得済みの条文は取り直さない
+    if (!skipTextTransforms && ext.settings.citation && ext.enableCitations) {
+      try {
+        ext.enableCitations({ prefetchOnly: true });
+      } catch (e) {
+        console.error("egov-ext: Error starting citations early:", e);
+      }
+    }
+
     if (!skipTextTransforms) {
       // 横書き表記変換 (全角算用数字＆半角かっこ号見出し)
       if (ext.settings.horizontal && isLawPage && ext.applyHorizontalConversion) {

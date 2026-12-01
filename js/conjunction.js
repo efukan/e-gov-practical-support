@@ -11,6 +11,10 @@
  * 【選択】（赤系）
  *   大：又は   ── 太字 ＋ 濃い赤 ＋ 太下線
  *   小：若しくは ─ 通常 ＋ 赤色     ＋ 細下線
+ *
+ * 本文には CSS Custom Highlight API で色を付ける（span を入れない。utils.js の createTextHighlightLayer）。
+ * ::highlight では font-weight が効かないので、太字は text-shadow で表す（style.css）。
+ * span を入れる従来の方式は、Highlight API が使えない環境・Shadow DOM の中・ポップアップに出す複製に使う。
  */
 
 window.egovExt = window.egovExt || {};
@@ -33,10 +37,96 @@ window.egovExt = window.egovExt || {};
   };
 
   /**
-   * 接続詞の色分けハイライトをDOMに適用する関数
-   * @param {HTMLElement|null} [targetContainer=null] - 適用対象のDOMコンテナ
+   * Highlight 方式で付けるときの名前（接続詞ごと）。優先度は薄字（-3）より上・マーカー・メモ（0）より下
    */
-  ext.enableConjunctionHighlight = function(targetContainer = null) {
+  const CONJUNCTION_HIGHLIGHT_MAP = {
+    '並びに': 'egov-conj-and-major',
+    '及び': 'egov-conj-and-minor',
+    '又は': 'egov-conj-or-major',
+    '若しくは': 'egov-conj-or-minor'
+  };
+  const CONJUNCTION_HIGHLIGHT_NAMES = {};
+  Object.keys(CONJUNCTION_HIGHLIGHT_MAP).forEach(word => { CONJUNCTION_HIGHLIGHT_NAMES[CONJUNCTION_HIGHLIGHT_MAP[word]] = -2; });
+
+  /**
+   * ブロックの中で、接続詞を含むテキストノードを文書の順に集める
+   * @param {Element} block
+   * @returns {Text[]}
+   */
+  function collectConjNodes(block) {
+    const nodes = [];
+    const visit = (el) => {
+      const children = el.childNodes;
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        if (ch.nodeType === 3) {
+          if (ch.nodeValue && CONJUNCTION_CHECK_REGEX.test(ch.nodeValue)) {
+            nodes.push(ch);
+          }
+        } else if (ch.nodeType === 1) {
+          const tag = ch.tagName;
+          if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
+          const cls = typeof ch.className === 'string' ? ch.className : '';
+          const id = ch.id || '';
+          if (cls) {
+            if (cls.includes('egov-conjunction')) continue;
+            if (ext.EXCLUDED_CLASS_RE && ext.EXCLUDED_CLASS_RE.test(cls)) continue;
+          }
+          if ((cls.includes('egov-ext-') || id.startsWith('egov-ext-')) && ch.matches && ch.matches(ext.SELF_UI_SELECTOR)) {
+            continue;
+          }
+          visit(ch);
+        }
+      }
+    };
+    visit(block);
+    return nodes;
+  }
+
+  /**
+   * 本文のブロックに、Highlight 方式で接続詞の範囲を付ける（ブロックの中身が変わったときの引き直しにも使う）
+   * @param {Element} block
+   */
+  function highlightConjBlock(block) {
+    const blockText = block.textContent;
+    const entries = [];
+    if (CONJUNCTION_CHECK_REGEX.test(blockText)) {
+      const nodes = collectConjNodes(block);
+      for (let ni = 0; ni < nodes.length; ni++) {
+        const node = nodes[ni];
+        const text = node.nodeValue;
+        CONJUNCTION_SPLIT_REGEX.lastIndex = 0;
+        let match;
+        while ((match = CONJUNCTION_SPLIT_REGEX.exec(text)) !== null) {
+          const word = match[1];
+          entries.push([
+            CONJUNCTION_HIGHLIGHT_MAP[word],
+            new StaticRange({ startContainer: node, startOffset: match.index, endContainer: node, endOffset: match.index + word.length })
+          ]);
+        }
+      }
+    }
+    conjLayer.setBlock(block, entries.length ? entries : null);
+    block._egov_conjDone = blockText;
+  }
+
+  const conjLayer = ext.createTextHighlightLayer({
+    names: CONJUNCTION_HIGHLIGHT_NAMES,
+    recompute: (block) => {
+      if (!ext.settings || !ext.settings.global || !ext.settings.conjunction || !block.isConnected) {
+        conjLayer.setBlock(block, null);
+        return;
+      }
+      highlightConjBlock(block);
+    }
+  });
+
+  /**
+   * 接続詞の色分けハイライトを適用する関数
+   * @param {HTMLElement|null} [targetContainer=null] - 適用対象のDOMコンテナ（省略時は本文全体を分割処理）
+   * @param {{spans?: boolean, preview?: boolean}} [options] - spans: span 方式で付ける。preview: ポップアップ用の複製（元の HTML を退避しない）
+   */
+  ext.enableConjunctionHighlight = function(targetContainer = null, options = {}) {
     if (!targetContainer) {
       ext.cancelTask('conjunction');
     }
@@ -44,13 +134,26 @@ window.egovExt = window.egovExt || {};
 
     const container = targetContainer || ext.getLawContainer();
     if (!container) return;
+    const preview = Boolean(options && options.preview);
+    const forceSpans = Boolean(options && options.spans);
+    const canHighlight = !forceSpans && conjLayer.isEnabled();
+    if (canHighlight) {
+      ext.watchTextHighlightRoot(targetContainer ? ext.getLawContainer() : container);
+    }
 
     // 変換対象の末端ブロックを収集する（サイドバー・見出し等の除外もここで行われる）
     const blocks = ext.collectLeafBlocks(container, targetContainer);
 
     const processConjunction = (block) => {
       const blockText = block.textContent;
-      if (block._egov_conjDone === blockText) {
+      // Shadow DOM の中は文書のスタイル（::highlight）が届かないので span 方式にする
+      const useHighlight = canHighlight && !(ext.hasShadowRoots && block.getRootNode && block.getRootNode() !== document);
+      if (block._egov_conjDone === blockText && (!useHighlight || conjLayer.hasBlock(block) || !CONJUNCTION_CHECK_REGEX.test(blockText))) {
+        return;
+      }
+
+      if (useHighlight) {
+        highlightConjBlock(block);
         return;
       }
 
@@ -66,33 +169,7 @@ window.egovExt = window.egovExt || {};
         return;
       }
 
-      const nodes = [];
-      const collectConjNodes = (el) => {
-        const children = el.childNodes;
-        for (let i = 0; i < children.length; i++) {
-          const ch = children[i];
-          if (ch.nodeType === 3) {
-            if (ch.nodeValue && CONJUNCTION_CHECK_REGEX.test(ch.nodeValue)) {
-              nodes.push(ch);
-            }
-          } else if (ch.nodeType === 1) {
-            const tag = ch.tagName;
-            if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEXTAREA') continue;
-            const cls = typeof ch.className === 'string' ? ch.className : '';
-            const id = ch.id || '';
-            if (cls) {
-              if (cls.includes('egov-conjunction')) continue;
-              if (ext.EXCLUDED_CLASS_RE && ext.EXCLUDED_CLASS_RE.test(cls)) continue;
-            }
-            if ((cls.includes('egov-ext-') || id.startsWith('egov-ext-')) && ch.matches && ch.matches(ext.SELF_UI_SELECTOR)) {
-              continue;
-            }
-            collectConjNodes(ch);
-          }
-        }
-      };
-      collectConjNodes(block);
-
+      const nodes = collectConjNodes(block);
       if (nodes.length === 0) {
         block._egov_conjDone = blockText;
         return;
@@ -134,7 +211,7 @@ window.egovExt = window.egovExt || {};
           frag.appendChild(document.createTextNode(text.substring(lastIdx)));
         }
 
-        if (!saved && ext.saveOriginalHTML) {
+        if (!preview && !saved && ext.saveOriginalHTML) {
           ext.saveOriginalHTML(block);
           saved = true;
         }
@@ -154,10 +231,11 @@ window.egovExt = window.egovExt || {};
   };
 
   /**
-   * 接続詞の色分けハイライトを無効化する関数
+   * 接続詞の色分けハイライトを無効化する関数（Highlight の範囲も外す。span 方式の DOM の巻き戻しは content.js が行う）
    */
   ext.disableConjunctionHighlight = function() {
     ext.cancelTask('conjunction');
+    conjLayer.clear();
     document.body.classList.remove('egov-ext-conjunction-active');
   };
 

@@ -355,6 +355,41 @@ body.egov-ext-dim-active a.egov-ext-dimmed-text {
   background-color: rgba(109, 40, 217, 0.08) !important;
 }
 
+/*
+  本文の括弧・薄字は CSS Custom Highlight API で色を付ける（js/dim.js。span を入れないので大きな法令でも速い）。
+  上の .egov-ext-dimmed-text / .egov-ext-bracket-level-N は、Highlight API が使えない環境とポップアップ内の複製用。
+  ::highlight では font-weight・border-radius が効かないため、括弧の太字は text-shadow で表す。
+  リンクの中・定義語の中の文字には薄字の範囲を付けない（それぞれの色を優先。js/dim.js が除く）。
+*/
+::highlight(egov-dim) {
+  color: #838A97;
+}
+::highlight(egov-bracket-1) {
+  color: #b91c1c;
+  background-color: rgba(185, 28, 28, 0.08);
+  text-shadow: 0.5px 0 0 #b91c1c, -0.3px 0 0 #b91c1c;
+}
+::highlight(egov-bracket-2) {
+  color: #15803d;
+  background-color: rgba(21, 128, 61, 0.08);
+  text-shadow: 0.5px 0 0 #15803d, -0.3px 0 0 #15803d;
+}
+::highlight(egov-bracket-3) {
+  color: #b45309;
+  background-color: rgba(180, 83, 9, 0.08);
+  text-shadow: 0.5px 0 0 #b45309, -0.3px 0 0 #b45309;
+}
+::highlight(egov-bracket-4) {
+  color: #1d4ed8;
+  background-color: rgba(29, 78, 216, 0.08);
+  text-shadow: 0.5px 0 0 #1d4ed8, -0.3px 0 0 #1d4ed8;
+}
+::highlight(egov-bracket-5) {
+  color: #6d28d9;
+  background-color: rgba(109, 40, 217, 0.08);
+  text-shadow: 0.5px 0 0 #6d28d9, -0.3px 0 0 #6d28d9;
+}
+
 /* ----- 4. ヘッダーコンテナ (Header Container: 切り替えボタン・お気に入り・条文ジャンプ検索) ----- */
 .egov-ext-header-container {
   position: fixed !important;
@@ -948,6 +983,38 @@ body.egov-ext-dim-active .egov-ext-dimmed-text .egov-conjunction-or-minor,
 body.egov-ext-dim-active .egov-conjunction-or-major .egov-ext-dimmed-text,
 body.egov-ext-dim-active .egov-conjunction-or-minor .egov-ext-dimmed-text {
   color: #b3261e !important;
+}
+
+/*
+  本文の接続詞は CSS Custom Highlight API で色を付ける（js/conjunction.js）。上の .egov-conjunction-* は、
+  Highlight API が使えない環境とポップアップ内の複製用。::highlight では font-weight が効かないため、
+  「並びに」「又は」の太字は text-shadow で表す。優先度が薄字より上なので、括弧書きの中でも接続詞の色になる。
+*/
+::highlight(egov-conj-and-major) {
+  color: #0b57d0;
+  text-decoration: underline solid #0b57d0;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-shadow: 0.5px 0 0 #0b57d0, -0.3px 0 0 #0b57d0;
+}
+::highlight(egov-conj-and-minor) {
+  color: #0b57d0;
+  text-decoration: underline solid #0b57d0;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+::highlight(egov-conj-or-major) {
+  color: #b3261e;
+  text-decoration: underline solid #b3261e;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-shadow: 0.5px 0 0 #b3261e, -0.3px 0 0 #b3261e;
+}
+::highlight(egov-conj-or-minor) {
+  color: #b3261e;
+  text-decoration: underline solid #b3261e;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
 }
 
 /* ----- 7. レンダリングの高速化 (Fast Rendering for Massive DOMs) ----- */

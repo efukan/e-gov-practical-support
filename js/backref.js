@@ -297,6 +297,8 @@ window.egovExt = window.egovExt || {};
     wrap.className = 'egov-ext-backref-preview-article';
     while (clone.firstChild) wrap.appendChild(clone.firstChild);
     if (target === clone) wrap.classList.add('egov-ext-backref-preview-target');
+    // 本文の括弧・接続詞の色（Highlight）は複製に写らないので、複製に付け直す
+    if (ext.decorateClonedLawText) ext.decorateClonedLawText(wrap);
     body.appendChild(wrap);
 
     const container = document.createElement('div');

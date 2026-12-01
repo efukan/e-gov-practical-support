@@ -307,6 +307,313 @@ window.egovExt = window.egovExt || {};
     return fragmentBuilderDoc.createDocumentFragment();
   };
 
+  // =====================================================================
+  // 本文の文字に、DOM を変えずに色を付ける層（CSS Custom Highlight API）
+  //
+  // 括弧の薄字化・虹色カッコ・接続詞の色分けは、span を入れずに StaticRange を Highlight に登録して色を付ける。
+  // span を入れる方式は、Chrome のアクセシビリティ機能が働いていると 1 要素ごとに約 30µs かかり、
+  // 地方税法では括弧と接続詞だけで約 3 秒かかっていた。
+  //
+  // 注意（実測にもとづく）:
+  // - Chrome は Highlight のどれかが変わるたびに、登録してある全範囲を検証し直す（1 範囲あたり約 1.5µs。
+  //   地方税法の括弧と接続詞で約 7 万範囲 → 1 回約 100ms）。そこで変更はためておき、まとめて反映する
+  //   （最初の 1 回は即時。以降は範囲の数に応じた間隔を空ける）。
+  // - StaticRange は DOM が変わっても追従しない。横書き変換で文字数が変わったり、定義語の印でテキストノードが
+  //   差し替わったりしたブロックは、MutationObserver で見つけて引き直す。
+  // - 本文から切り離されたブロック（e-Gov の描き直し）の範囲は、反映のたびに捨てる。
+  // =====================================================================
+
+  /**
+   * 範囲の変更をまとめて反映する最短の間隔（ミリ秒）
+   * @type {number}
+   */
+  const TEXT_HIGHLIGHT_MIN_FLUSH_INTERVAL_MS = 300;
+
+  /**
+   * 反映の間隔を範囲の数から決める係数（範囲数 ÷ この値 = 間隔ミリ秒）。
+   * 7 万範囲で約 0.7 秒おきにし、検証に使う時間をおおむね 1 割台に抑える
+   * @type {number}
+   */
+  const TEXT_HIGHLIGHT_RANGES_PER_MS = 100;
+
+  /** @type {Set<Object>} 作成済みの層 */
+  const textHighlightLayers = new Set();
+  let textHighlightFlushQueued = false;
+  let textHighlightFlushTimer = null;
+  let textHighlightLastFlushAt = -Infinity;
+  let textHighlightObserver = null;
+  let textHighlightObservedRoot = null;
+
+  const highlightNow = () => (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+
+  /**
+   * この環境で CSS Custom Highlight API（StaticRange を含む）が使えるか
+   * @returns {boolean}
+   */
+  ext.supportsTextHighlights = function() {
+    try {
+      return typeof CSS !== 'undefined' && !!CSS && !!CSS.highlights && typeof CSS.highlights.set === 'function' &&
+        typeof Highlight === 'function' && typeof StaticRange === 'function';
+    } catch (e) {
+      return false;
+    }
+  };
+
+  function countTextHighlightRanges() {
+    let total = 0;
+    textHighlightLayers.forEach(layer => { total += layer._rangeCount(); });
+    return total;
+  }
+
+  function runTextHighlightFlush() {
+    textHighlightFlushQueued = false;
+    if (textHighlightFlushTimer !== null) {
+      clearTimeout(textHighlightFlushTimer);
+      textHighlightFlushTimer = null;
+    }
+    textHighlightLastFlushAt = highlightNow();
+    textHighlightLayers.forEach(layer => {
+      try {
+        layer._flush();
+      } catch (e) {
+        console.error('egov-ext: Failed to apply text highlights:', e);
+      }
+    });
+  }
+
+  function scheduleTextHighlightFlush() {
+    if (textHighlightFlushQueued) return;
+    textHighlightFlushQueued = true;
+    const interval = Math.max(TEXT_HIGHLIGHT_MIN_FLUSH_INTERVAL_MS, countTextHighlightRanges() / TEXT_HIGHLIGHT_RANGES_PER_MS);
+    const wait = textHighlightLastFlushAt + interval - highlightNow();
+    if (wait <= 0) {
+      // 間が空いていれば、いま処理している塊（画面に出ている所）を待たせずに出す。
+      // 同じターンで処理した括弧と接続詞をまとめて 1 回にするため、マイクロタスクで反映する
+      const run = () => { if (textHighlightFlushQueued) runTextHighlightFlush(); };
+      if (typeof queueMicrotask === 'function') queueMicrotask(run);
+      else Promise.resolve().then(run);
+    } else {
+      textHighlightFlushTimer = setTimeout(runTextHighlightFlush, wait);
+    }
+  }
+
+  /**
+   * 範囲を付けたブロックの中の DOM が変わったら、そのブロックを引き直す
+   * @param {MutationRecord[]} records
+   */
+  function onTextHighlightMutations(records) {
+    if (textHighlightLayers.size === 0) return;
+    const touched = new Set();
+    for (let i = 0; i < records.length; i++) {
+      let n = records[i].target;
+      if (n && n.nodeType !== 1) n = n.parentNode;
+      for (; n && n.nodeType === 1; n = n.parentNode) {
+        let tracked = false;
+        textHighlightLayers.forEach(layer => { if (!tracked && layer.hasBlock(n)) tracked = true; });
+        if (tracked) {
+          touched.add(n);
+          break;
+        }
+        if (n === textHighlightObservedRoot) break;
+      }
+    }
+    if (touched.size === 0) return;
+    touched.forEach(block => {
+      textHighlightLayers.forEach(layer => {
+        if (!layer.hasBlock(block)) return;
+        try {
+          layer._recompute(block);
+        } catch (e) {
+          console.error('egov-ext: Failed to recompute text highlights:', e);
+        }
+      });
+    });
+  }
+
+  /**
+   * 範囲を付ける本文の枠を見張る（ブロックの中身が変わったら引き直すため）
+   * @param {Node} root
+   */
+  ext.watchTextHighlightRoot = function(root) {
+    if (!root || typeof MutationObserver === 'undefined') return;
+    if (textHighlightObserver && textHighlightObservedRoot === root) return;
+    if (!textHighlightObserver) textHighlightObserver = new MutationObserver(onTextHighlightMutations);
+    textHighlightObserver.disconnect();
+    textHighlightObservedRoot = root;
+    try {
+      textHighlightObserver.observe(root, { childList: true, characterData: true, subtree: true });
+    } catch (e) {
+      textHighlightObservedRoot = null;
+    }
+  };
+
+  function stopWatchingIfIdle() {
+    let any = false;
+    textHighlightLayers.forEach(layer => { if (layer._active()) any = true; });
+    if (any || !textHighlightObserver) return;
+    // まだ届いていない記録は、消した後の範囲に対するものなので捨てる
+    textHighlightObserver.takeRecords();
+    textHighlightObserver.disconnect();
+    textHighlightObservedRoot = null;
+  }
+
+  /**
+   * 本文の文字に色を付ける層を作る。
+   * @param {Object} config
+   * @param {Object<string, number>} config.names - Highlight の名前 → 優先度（マーカー・メモの 0 より下にする）
+   * @param {(block: Element) => void} config.recompute - ブロックの中身が変わったときに、範囲を作り直す処理
+   * @param {string[]} [config.hideWhenPrinting] - 印刷のときは外す Highlight の名前
+   * @returns {{setBlock: Function, hasBlock: Function, clear: Function, isEnabled: Function}}
+   */
+  ext.createTextHighlightLayer = function(config) {
+    const names = config.names || {};
+    const blocks = new Map();   // block -> [[name, StaticRange], ...]（反映済み）
+    const pending = new Map();  // block -> entries | null（未反映。null は削除）
+    let highlights = null;      // name -> Highlight
+    let rangeCount = 0;
+    let printing = false;
+    const hideWhenPrinting = config.hideWhenPrinting || [];
+
+    const register = () => {
+      if (highlights) return;
+      highlights = {};
+      Object.keys(names).forEach(name => {
+        const h = new Highlight();
+        try { h.priority = names[name]; } catch (e) {}
+        highlights[name] = h;
+        if (!(printing && hideWhenPrinting.includes(name))) CSS.highlights.set(name, h);
+      });
+    };
+
+    const removeEntries = (entries) => {
+      for (let i = 0; i < entries.length; i++) {
+        const h = highlights && highlights[entries[i][0]];
+        if (h) h.delete(entries[i][1]);
+      }
+      rangeCount -= entries.length;
+    };
+
+    const layer = {
+      /** この環境で使えるか */
+      isEnabled() {
+        return ext.supportsTextHighlights();
+      },
+      /**
+       * ブロックの範囲を差し替える（反映はまとめて行う）
+       * @param {Element} block
+       * @param {Array<[string, StaticRange]>|null} entries
+       */
+      setBlock(block, entries) {
+        if (!entries || entries.length === 0) {
+          if (!blocks.has(block) && !pending.has(block)) return;
+          pending.set(block, null);
+        } else {
+          pending.set(block, entries);
+        }
+        scheduleTextHighlightFlush();
+      },
+      /** このブロックに範囲を付けている（付ける予定がある）か */
+      hasBlock(block) {
+        return blocks.has(block) || (pending.has(block) && pending.get(block) !== null);
+      },
+      /** すべての範囲を外し、Highlight の登録を解く */
+      clear() {
+        pending.clear();
+        blocks.clear();
+        rangeCount = 0;
+        if (highlights) {
+          Object.keys(highlights).forEach(name => {
+            if (CSS.highlights.get(name) === highlights[name]) CSS.highlights.delete(name);
+          });
+          highlights = null;
+        }
+        stopWatchingIfIdle();
+      },
+      _active() {
+        return blocks.size > 0 || pending.size > 0;
+      },
+      _rangeCount() {
+        return rangeCount;
+      },
+      _recompute(block) {
+        config.recompute(block);
+      },
+      _flush() {
+        // 本文から切り離されたブロック（e-Gov の描き直し）の範囲は捨てる
+        if (blocks.size > 0) {
+          blocks.forEach((entries, block) => {
+            if (!block.isConnected && !pending.has(block)) pending.set(block, null);
+          });
+        }
+        if (pending.size === 0) return;
+        register();
+        pending.forEach((entries, block) => {
+          const old = blocks.get(block);
+          if (old) removeEntries(old);
+          if (entries && block.isConnected) {
+            for (let i = 0; i < entries.length; i++) {
+              const h = highlights[entries[i][0]];
+              if (h) h.add(entries[i][1]);
+            }
+            rangeCount += entries.length;
+            blocks.set(block, entries);
+          } else {
+            blocks.delete(block);
+          }
+        });
+        pending.clear();
+      },
+      _setPrinting(on) {
+        printing = on;
+        if (!highlights) return;
+        hideWhenPrinting.forEach(name => {
+          const h = highlights[name];
+          if (!h) return;
+          if (on) {
+            if (CSS.highlights.get(name) === h) CSS.highlights.delete(name);
+          } else {
+            CSS.highlights.set(name, h);
+          }
+        });
+      }
+    };
+    textHighlightLayers.add(layer);
+    return layer;
+  };
+
+  // 印刷するときは、薄字化など印刷に向かない色を外す（印刷用スタイルの span 方式と同じ見た目にする）
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('beforeprint', () => {
+      textHighlightLayers.forEach(layer => layer._setPrinting(true));
+    });
+    window.addEventListener('afterprint', () => {
+      textHighlightLayers.forEach(layer => layer._setPrinting(false));
+    });
+  }
+
+  /**
+   * ポップアップに出す複製（cloneNode した本文）にも、括弧の薄字化・接続詞の色分けを付ける。
+   * 本文の色は Highlight で付けており複製には写らないので、複製には従来の span 方式で付ける（小さいので軽い）
+   * @param {Element} root - 複製した本文
+   */
+  ext.decorateClonedLawText = function(root) {
+    if (!root || !ext.settings || !ext.settings.global) return;
+    if (ext.settings.dim && ext.enableDimParentheses) {
+      try {
+        ext.enableDimParentheses(root, { spans: true, preview: true });
+      } catch (e) {
+        console.error('egov-ext: Failed to dim parentheses in preview:', e);
+      }
+    }
+    if (ext.settings.conjunction && ext.enableConjunctionHighlight) {
+      try {
+        ext.enableConjunctionHighlight(root, { spans: true, preview: true });
+      } catch (e) {
+        console.error('egov-ext: Failed to highlight conjunctions in preview:', e);
+      }
+    }
+  };
+
   /**
    * 指定ノードの子孫要素数を数える。ただし limit に達した時点で打ち切る。
    * querySelectorAll('*').length と違い、巨大なサブツリーでも全要素を列挙しない。

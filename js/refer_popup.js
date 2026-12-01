@@ -225,6 +225,8 @@ window.egovExt = window.egovExt || {};
       el.removeAttribute('id');
       el.removeAttribute('name');
     });
+    // 本文の括弧・接続詞の色（Highlight）は複製に写らないので、複製に付け直す
+    if (ext.decorateClonedLawText) ext.decorateClonedLawText(clone);
 
     const container = document.createElement('div');
     container.className = 'egov-ext-preview-container';

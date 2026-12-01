@@ -36,7 +36,20 @@ async function createTestEnv(html, options = {}) {
 
   window.HTMLElement.prototype.scrollIntoView = function() {};
   window.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
-  window.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+  if (!options.realMutationObserver) {
+    window.MutationObserver = class { observe() {} disconnect() {} takeRecords() { return []; } };
+  }
+  if (options.highlightApi) {
+    // CSS Custom Highlight API のモック（jsdom には無い）。StaticRange は jsdom のものを使う
+    window.Highlight = class Highlight extends Set {
+      constructor(...ranges) { super(ranges); this.priority = 0; }
+    };
+    window.CSS = { highlights: new Map() };
+  }
+  // スクリプトは Node の global 上で評価されるため、global 側にも置く（前のテストの値を持ち越さない）
+  global.CSS = options.highlightApi ? window.CSS : undefined;
+  global.Highlight = options.highlightApi ? window.Highlight : undefined;
+  global.StaticRange = options.highlightApi ? window.StaticRange : undefined;
 
   // 被引用APIのモック
   window.fetch = async (url) => {
@@ -4026,6 +4039,162 @@ async function check(name, fn) {
     if (inyoCount !== 0) throw new Error('条文が無いのに被引用APIを呼びました');
     if (!ext.citationRevisionCache.get('415AC0000000057')) throw new Error('取得したリビジョン情報がキャッシュされていません');
     return 'リビジョン情報を先読みしてキャッシュ';
+  });
+
+  // ==========================================
+  // 括弧・接続詞の Highlight 方式（CSS Custom Highlight API）
+  // ==========================================
+  console.log('\n--- 括弧・接続詞の Highlight 方式 ---');
+
+  const HL_LAW_HTML = `<!DOCTYPE html><html><body>
+<div class="sidebar"><div class="tocitem"><a href="#Mp-At_1">第一条</a></div></div>
+<div class="main-content"><div class="LawBody">
+  <div class="_div_Article" id="Mp-At_1">
+    <div class="_div_ArticleTitle"><span>第一条</span></div>
+    <div class="_div_Paragraph" id="Mp-At_1-Pr_1">
+      <div class="_div_ParagraphSentence" id="s1">甲又は乙（<a href="/law/129AC0000000089#Mp-At_709">民法第七百九条</a>及び丙（丁を含む。）をいう。）並びに戊若しくは己</div>
+    </div>
+  </div>
+</div></div>
+</body></html>`;
+
+  /** Highlight に登録された範囲の文字列を名前ごとに返す */
+  const highlightTexts = (window, name) => {
+    const h = window.CSS.highlights.get(name);
+    if (!h) return [];
+    return Array.from(h).map(r => r.startContainer.nodeValue.slice(r.startOffset, r.endOffset));
+  };
+  const waitForHighlightFlush = () => new Promise(r => setTimeout(r, 450));
+
+  await check('Highlight 方式: 括弧・接続詞に span を入れず、Highlight に範囲を登録する（リンクの中は薄字にしない）', async () => {
+    const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });
+    ext.disableDimParentheses();
+    ext.disableConjunctionHighlight();
+    ext.restoreAllOriginalHTML();
+    const block = window.document.getElementById('s1');
+    ext.enableDimParentheses(block);
+    ext.enableConjunctionHighlight(block);
+    await waitForHighlightFlush();
+
+    if (block.querySelector('.egov-ext-dimmed-text, .egov-ext-bracket, .egov-conjunction')) {
+      throw new Error('Highlight 方式なのに span が入りました');
+    }
+    const b1 = highlightTexts(window, 'egov-bracket-1').join('');
+    const b2 = highlightTexts(window, 'egov-bracket-2').join('');
+    if (b1 !== '（）' || b2 !== '（）') throw new Error(`括弧の範囲が想定外です: level1=${b1} level2=${b2}`);
+    const dims = highlightTexts(window, 'egov-dim');
+    if (dims.some(t => t.includes('民法'))) throw new Error(`リンクの中が薄字の範囲に入っています: ${JSON.stringify(dims)}`);
+    if (!dims.includes('丁を含む。') || !dims.includes('をいう。')) throw new Error(`薄字の範囲が想定外です: ${JSON.stringify(dims)}`);
+    const conj = ['egov-conj-or-major', 'egov-conj-and-minor', 'egov-conj-and-major', 'egov-conj-or-minor'].map(n => highlightTexts(window, n).join(','));
+    if (conj.join('|') !== '又は|及び|並びに|若しくは') throw new Error(`接続詞の範囲が想定外です: ${conj.join('|')}`);
+    const pr = window.CSS.highlights.get('egov-dim').priority;
+    const pc = window.CSS.highlights.get('egov-conj-or-major').priority;
+    if (!(pr < pc && pc < 0)) throw new Error(`優先度が想定外です: dim=${pr} conj=${pc}`);
+    return `括弧 ${b1}${b2}・薄字 ${dims.length} 区間・接続詞 ${conj.join('/')}`;
+  });
+
+  await check('Highlight 方式: 定義語の印や横書き変換でブロックの中身が変わったら、範囲を引き直す', async () => {
+    const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true, realMutationObserver: true });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true, definition: false, horizontal: false });
+    ext.disableDimParentheses();
+    ext.disableConjunctionHighlight();
+    ext.restoreAllOriginalHTML();
+    const doc = window.document;
+    const block = doc.getElementById('s1');
+    ext.enableDimParentheses(block);
+    ext.enableConjunctionHighlight(block);
+    await waitForHighlightFlush();
+
+    // 定義語の印と同じように、テキストノードを span 入りのフラグメントへ差し替える
+    const last = block.lastChild; // 「）並びに戊若しくは己」
+    const idx = last.nodeValue.indexOf('戊');
+    const frag = doc.createDocumentFragment();
+    frag.appendChild(doc.createTextNode(last.nodeValue.slice(0, idx)));
+    const sp = doc.createElement('span');
+    sp.className = 'egov-definition-word';
+    sp.textContent = '戊';
+    frag.appendChild(sp);
+    frag.appendChild(doc.createTextNode(last.nodeValue.slice(idx + 1)));
+    block.replaceChild(frag, last);
+    // 横書き変換と同じように、文字数の変わる書き換えをする
+    const first = block.firstChild;
+    first.nodeValue = '甲又は乙乙（';
+    await waitForHighlightFlush();
+
+    const all = [];
+    window.CSS.highlights.forEach((h, name) => h.forEach(r => all.push([name, r])));
+    const stale = all.filter(([, r]) => !r.startContainer.isConnected || r.endOffset > r.startContainer.nodeValue.length);
+    if (stale.length) throw new Error(`切り離されたノード・範囲外を指す範囲が ${stale.length} 個残っています`);
+    const conj = highlightTexts(window, 'egov-conj-or-minor').join(',');
+    if (conj !== '若しくは') throw new Error(`差し替え後の「若しくは」の範囲が想定外です: ${conj}`);
+    const b1 = highlightTexts(window, 'egov-bracket-1').join('');
+    if (b1 !== '（）') throw new Error(`文字数の変わった後の括弧の範囲が想定外です: ${b1}`);
+    return '差し替え・文字数の変化の後も、範囲は今のテキストノードを指す';
+  });
+
+  await check('Highlight 方式: 無効化で Highlight の登録を外し、切り離されたブロックの範囲は捨てる', async () => {
+    const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });
+    ext.disableDimParentheses();
+    ext.disableConjunctionHighlight();
+    ext.restoreAllOriginalHTML();
+    const doc = window.document;
+    const block = doc.getElementById('s1');
+    ext.enableDimParentheses(block);
+    await waitForHighlightFlush();
+    const before = window.CSS.highlights.get('egov-dim').size;
+    // e-Gov の描き直しでブロックが本文から外れた後、次の反映で範囲が捨てられる
+    const para = doc.getElementById('Mp-At_1-Pr_1');
+    para.remove();
+    const other = doc.createElement('div');
+    other.className = '_div_ParagraphSentence';
+    other.textContent = '別の文（括弧）';
+    doc.querySelector('.LawBody').appendChild(other);
+    ext.enableDimParentheses(other);
+    await waitForHighlightFlush();
+    const after = Array.from(window.CSS.highlights.get('egov-bracket-1')).every(r => r.startContainer.isConnected);
+    if (!after) throw new Error('本文から外れたブロックの範囲が残っています');
+    ext.disableDimParentheses();
+    if (window.CSS.highlights.has('egov-dim') || window.CSS.highlights.has('egov-bracket-1')) {
+      throw new Error('無効化しても Highlight の登録が残っています');
+    }
+    return `無効化前 ${before} 範囲 → 外れたブロック分を捨て、無効化で登録解除`;
+  });
+
+  await check('Highlight 方式: 印刷するときは薄字の Highlight を外し、終わったら戻す', async () => {
+    const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true });
+    ext.disableDimParentheses();
+    ext.restoreAllOriginalHTML();
+    ext.enableDimParentheses(window.document.getElementById('s1'));
+    await waitForHighlightFlush();
+    window.dispatchEvent(new window.Event('beforeprint'));
+    const hidden = !window.CSS.highlights.has('egov-dim') && window.CSS.highlights.has('egov-bracket-1');
+    window.dispatchEvent(new window.Event('afterprint'));
+    const restored = window.CSS.highlights.has('egov-dim');
+    ext.disableDimParentheses();
+    if (!hidden || !restored) throw new Error(`印刷中 hidden=${hidden} / 印刷後 restored=${restored}`);
+    return '印刷中は薄字だけ外れる';
+  });
+
+  await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {
+    const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });
+    ext.disableDimParentheses();
+    ext.disableConjunctionHighlight();
+    ext.restoreAllOriginalHTML();
+    const savedBefore = ext.modifiedElements ? ext.modifiedElements.size : 0;
+    const clone = window.document.getElementById('Mp-At_1-Pr_1').cloneNode(true);
+    ext.decorateClonedLawText(clone);
+    const brackets = clone.querySelectorAll('.egov-ext-bracket').length;
+    const conj = clone.querySelectorAll('.egov-conjunction').length;
+    const savedAfter = ext.modifiedElements ? ext.modifiedElements.size : 0;
+    if (brackets !== 4 || conj !== 4) throw new Error(`複製の span が想定外です: 括弧=${brackets} 接続詞=${conj}`);
+    if (savedAfter !== savedBefore) throw new Error('複製の書き換えで元の HTML を退避しました（本文の巻き戻し対象に入ってしまう）');
+    if (window.document.getElementById('s1').querySelector('.egov-ext-bracket')) throw new Error('本文に span が入りました');
+    if (window.CSS.highlights.has('egov-dim')) throw new Error('複製のために Highlight を登録しました');
+    return `複製に 括弧 ${brackets}・接続詞 ${conj} の span`;
   });
 
   console.log('\n==========================================');

@@ -36,7 +36,17 @@ async function createTestEnv(html, options = {}) {
         get: async () => ({ ...storage }),
         set: async (o) => Object.assign(storage, o)
       },
-      local: { get: async () => ({}), set: async () => {} },
+      local: options.localStore ? {
+        // 中身を持つ chrome.storage.local の模型（テストの環境をまたいで同じ保存先を使える）
+        get: async (keys) => {
+          const out = {};
+          const list = keys === null || keys === undefined ? Object.keys(options.localStore) : (Array.isArray(keys) ? keys : [keys]);
+          list.forEach(k => { if (k in options.localStore) out[k] = JSON.parse(JSON.stringify(options.localStore[k])); });
+          return out;
+        },
+        set: async (obj) => { Object.keys(obj).forEach(k => { options.localStore[k] = JSON.parse(JSON.stringify(obj[k])); }); },
+        remove: async (keys) => { (Array.isArray(keys) ? keys : [keys]).forEach(k => delete options.localStore[k]); }
+      } : { get: async () => ({}), set: async () => {} },
       onChanged: { addListener() {} }
     },
     runtime: { onMessage: { addListener() {} }, openOptionsPage() {} },
@@ -4576,6 +4586,110 @@ async function check(name, fn) {
     if (tip.el.classList.contains('visible')) throw new Error('本文の枠がスクロールしてもツールチップが閉じません');
     tip.destroy();
     return '目次の欄では閉じず、本文の枠で閉じる';
+  });
+
+  await check('定義語の抽出結果: 初めて開いたときに保存し、開き直したときは保存した結果ですぐ使い、後ろの抽出と同じなら付け直さない', async () => {
+    const store = {};
+    const settingsAll = { global: true, definition: true, dim: true, conjunction: true, horizontal: true };
+    // 1 回目: いつもどおり抽出して保存する
+    const first = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    first.ext.settings = Object.assign({}, first.ext.DEFAULT_SETTINGS, settingsAll);
+    await first.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    const key = Object.keys(store).find(k => k.startsWith('egovDefsCache:'));
+    if (!key || !/:h$/.test(key)) throw new Error(`抽出結果が保存されていません: ${Object.keys(store).join(',')}`);
+    if (!Array.isArray(store.egovDefsCacheIndex) || store.egovDefsCacheIndex.length !== 1) throw new Error('保存の一覧が想定外です');
+    const firstTerms = Array.from(first.ext.definitionMap.keys()).sort().join(',');
+    const firstDefs = highlightTexts(first.window, 'egov-def-word').sort().join(',');
+
+    // 2 回目: 同じ本文を開き直す
+    const second = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    second.ext.settings = Object.assign({}, second.ext.DEFAULT_SETTINGS, settingsAll);
+    second.ext.disableDefinitionHighlighting();
+    let restoredResult = null;
+    let termsAtRestore = '';
+    const origRestore = second.ext.restoreDefinitionsFromCache;
+    second.ext.restoreDefinitionsFromCache = async function() {
+      restoredResult = await origRestore.apply(this, arguments);
+      termsAtRestore = Array.from(second.ext.definitionMap.keys()).sort().join(',');
+      return restoredResult;
+    };
+    let extractResult = null;
+    const origExtract = second.ext.extractDefinitionsAsync;
+    second.ext.extractDefinitionsAsync = function() {
+      const p = origExtract.apply(this, arguments);
+      Promise.resolve(p).then(r => { if (r) extractResult = r; });
+      return p;
+    };
+    await second.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    if (restoredResult !== true) throw new Error('開き直したのに保存した結果を使いませんでした');
+    if (termsAtRestore !== firstTerms) throw new Error(`保存した結果の語が想定外です: ${termsAtRestore} / ${firstTerms}`);
+    if (!extractResult || extractResult.changed !== false) throw new Error(`後ろの抽出で結果が変わった扱いになりました: ${JSON.stringify(extractResult)}`);
+    const secondDefs = highlightTexts(second.window, 'egov-def-word').sort().join(',');
+    if (secondDefs !== firstDefs) throw new Error(`開き直したときの定義語の印が想定外です: ${secondDefs} / ${firstDefs}`);
+    const decls = highlightTexts(second.window, 'egov-def-decl');
+    if (!decls.includes('特定情報')) throw new Error(`開き直したときの定義している箇所の印が想定外です: ${decls.join(',')}`);
+    return `保存→開き直しで使い回し（語 ${second.ext.definitionMap.size}、後ろの抽出は同じ結果）`;
+  });
+
+  await check('定義語の抽出結果: 本文の形が変わっていたら（条が増えた等）、保存した結果を使わない', async () => {
+    const store = {};
+    const settingsAll = { global: true, definition: true, horizontal: true };
+    const first = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    first.ext.settings = Object.assign({}, first.ext.DEFAULT_SETTINGS, settingsAll);
+    await first.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    if (!Object.keys(store).some(k => k.startsWith('egovDefsCache:'))) throw new Error('前提: 保存されていません');
+    // 同じ本文で開き、読み込みの処理が落ち着いてから条を足す（改正で本文が変わった状態の代わり）
+    const second = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    second.ext.settings = Object.assign({}, second.ext.DEFAULT_SETTINGS, settingsAll);
+    await new Promise(r => setTimeout(r, 800));
+    const doc = second.window.document;
+    const art = doc.createElement('div');
+    art.className = '_div_Article';
+    art.id = 'Mp-At_3';
+    art.innerHTML = '<div class="_div_ArticleTitle"><span>第三条</span></div><div class="_div_Paragraph" id="Mp-At_3-Pr_1"><div class="_div_ParagraphSentence">追加された条。</div></div>';
+    doc.querySelector('.LawBody').appendChild(art);
+    second.ext.disableDefinitionHighlighting();
+    if (second.ext.invalidateLeafBlocksCache) second.ext.invalidateLeafBlocksCache();
+    const used = await second.ext.restoreDefinitionsFromCache();
+    if (used) throw new Error('本文の形が変わっているのに保存した結果を使いました');
+    // 形が同じなら使う（条を外して元に戻す）
+    art.remove();
+    second.ext.disableDefinitionHighlighting();
+    if (second.ext.invalidateLeafBlocksCache) second.ext.invalidateLeafBlocksCache();
+    const usedSame = await second.ext.restoreDefinitionsFromCache();
+    if (!usedSame) throw new Error('本文の形が同じなのに保存した結果を使いませんでした');
+    return '本文が変わっていれば使わない';
+  });
+
+  await check('定義語の抽出結果: 本文がまだ空・描きかけの段階の抽出では、保存を上書きしない', async () => {
+    const store = {};
+    const settingsAll = { global: true, definition: true, horizontal: true };
+    const first = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    first.ext.settings = Object.assign({}, first.ext.DEFAULT_SETTINGS, settingsAll);
+    await first.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    const key = Object.keys(store).find(k => k.startsWith('egovDefsCache:'));
+    if (!key) throw new Error('前提: 保存されていません');
+    const saved = JSON.stringify(store[key]);
+    // 同じ法令のページを、本文がまだ空の状態で開く（e-Gov が本文を描く前に定義語の処理が走る）
+    const empty = await createTestEnv('<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody"></div></div></body></html>', { highlightApi: true, localStore: store });
+    empty.ext.settings = Object.assign({}, empty.ext.DEFAULT_SETTINGS, settingsAll);
+    await empty.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 500));
+    if (JSON.stringify(store[key]) !== saved) throw new Error('本文が空の段階の抽出で、保存を上書きしました');
+    // 描きかけ（第一条だけ）の段階でも上書きしない
+    const partialHtml = SAMPLE_LAW_HTML.replace(/<div class="_div_Article" id="Mp-At_2">[\s\S]*?<\/div>\n  <\/div>\n<\/div><\/div>/, '</div></div>');
+    if (partialHtml === SAMPLE_LAW_HTML) throw new Error('前提: 描きかけの本文を作れませんでした');
+    const partial = await createTestEnv(partialHtml, { highlightApi: true, localStore: store });
+    partial.ext.settings = Object.assign({}, partial.ext.DEFAULT_SETTINGS, settingsAll);
+    await partial.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    if (partial.ext.definitionMap.size === 0) throw new Error('前提: 描きかけの本文で定義語が抽出されていません');
+    if (JSON.stringify(store[key]) !== saved) throw new Error('描きかけの本文の抽出で、保存を上書きしました');
+    return '空・描きかけの段階では上書きしない';
   });
 
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {

@@ -1400,8 +1400,12 @@ window.egovExt = window.egovExt || {};
       const turnDeadline = acquireSharedTurnDeadline(getNow);
       const deadline = Math.min(now + CHUNK_TIME_BUDGET_MS, turnDeadline);
 
+      // 画面に出ているあたりから処理する最初の回は、画面内の分（VIEWPORT_NEAR_ITEMS まで）を時間に関係なく済ませる。
+      // 同じ回で他の処理が予算を使い切っていても、画面内の色などを次の回へ回さない（次の回の前に重い処理が入ると遅れる）
+      const finishNearFirst = Boolean(isFirst && order && order.nextIsNearViewport());
+
       // 大規模配列の初回起動時、すでに同ターン内で他タスクが予算を使い切っていれば即座に譲る
-      if (isFirst && enforceBudgetInFirstChunk && now >= deadline) {
+      if (isFirst && enforceBudgetInFirstChunk && !finishNearFirst && now >= deadline) {
         scheduleNextChunk();
         return;
       }
@@ -1438,6 +1442,11 @@ window.egovExt = window.egovExt || {};
             if (state.cancelled) {
               i++;
               break;
+            }
+            if (finishNearFirst) {
+              // 画面内の分を済ませたら、この回は終える
+              if (!order.nextIsNearViewport()) { i++; break; }
+              continue;
             }
             if ((!isFirst || enforceBudgetInFirstChunk) && (i - index + 1) % 16 === 0 && getNow() >= deadline) {
               i++;

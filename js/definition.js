@@ -964,6 +964,376 @@ window.egovExt = window.egovExt || {};
     return text;
   }
 
+  // =====================================================================
+  // 定義語の抽出結果の保存と使い回し
+  //
+  // 抽出は、法令全体の算用数字化が終わるのを待ってから始まる（地方税法で本文が出てから約 0.6 秒）。
+  // 同じ法令を開き直したときは、前に抽出した結果を端末の中（chrome.storage.local）から読んで、
+  // 括弧・接続詞と同時に定義語の印を付ける。抽出は後ろでいつもどおり行い、結果が違えば差し替えて付け直す。
+  //
+  // 抽出結果は本文の要素を直接指しているので、保存するときは「ID を持ついちばん近い祖先の ID」と
+  // そこからの子要素の番号（この拡張が足したボタンなどは数えない）に置き換える。
+  // 使い回すのは、法令のページ・算用数字化のオン・オフ・保存の形式が同じで、本文の版（Law RevisionID）・
+  // 文の数・条の ID の並びが一致するときだけ（改正などで本文が変わっていれば使わない）。
+  // =====================================================================
+
+  const DEF_CACHE_PREFIX = 'egovDefsCache:';
+  const DEF_CACHE_INDEX = 'egovDefsCacheIndex';
+  /** 保存の形式・抽出の仕組みを変えたら上げる（古い保存は使わない） */
+  const DEF_CACHE_VERSION = 1;
+  /** 保存しておく法令の数の上限（古いものから消す） */
+  const DEF_CACHE_MAX_ENTRIES = 12;
+  /** 保存の合計の上限（マーカー・メモなど他の保存のために、chrome.storage.local の枠を使い切らない） */
+  const DEF_CACHE_MAX_TOTAL_CHARS = 4 * 1024 * 1024;
+  /** 1 法令あたりの上限（これより大きい結果は保存しない） */
+  const DEF_CACHE_MAX_ENTRY_CHARS = 1536 * 1024;
+
+  /**
+   * 保存した抽出結果で印を付けたときの、その結果（後ろの抽出と比べるため）
+   * @type {{lawKey: string, horizontal: boolean, json: string, list: Object[]}|null}
+   */
+  let restoredDefinitionCache = null;
+
+  /**
+   * 子要素のうち、この拡張が足した要素（ボタン・印など）を除いたもの。保存したときと開いたときで
+   * 足した要素の有無が違っても、番号がずれないようにする
+   * @param {Element} parent
+   * @returns {Element[]}
+   */
+  function cacheChildren(parent) {
+    const out = [];
+    const kids = parent.children;
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i];
+      const cls = typeof k.className === 'string' ? k.className : '';
+      if (cls.indexOf('egov-ext-') >= 0 || (k.id && k.id.indexOf('egov-ext-') === 0)) continue;
+      out.push(k);
+    }
+    return out;
+  }
+
+  /**
+   * 要素の位置を「ID を持ついちばん近い祖先（自分を含む）の ID | そこからの子要素の番号」で表す
+   * @param {Element} el
+   * @param {Element} container
+   * @param {Map<Element, string|null>} memo
+   * @returns {string|null}
+   */
+  function locateForCache(el, container, memo) {
+    if (!el) return null;
+    if (memo.has(el)) return memo.get(el);
+    const path = [];
+    let cur = el;
+    while (cur && cur !== container && !cur.id) {
+      const parent = cur.parentElement;
+      if (!parent) { memo.set(el, null); return null; }
+      const idx = cacheChildren(parent).indexOf(cur);
+      if (idx < 0) { memo.set(el, null); return null; }
+      path.push(idx);
+      cur = parent;
+    }
+    if (!cur) { memo.set(el, null); return null; }
+    const loc = `${cur === container ? '' : cur.id}|${path.reverse().join('.')}`;
+    memo.set(el, loc);
+    return loc;
+  }
+
+  /**
+   * 保存した位置から要素を引く
+   * @param {string} loc
+   * @param {Element} container
+   * @param {Map<string, Element|null>} memo
+   * @returns {Element|null}
+   */
+  function resolveCacheLocator(loc, container, memo) {
+    if (typeof loc !== 'string') return null;
+    if (memo.has(loc)) return memo.get(loc);
+    const bar = loc.indexOf('|');
+    const id = loc.slice(0, bar);
+    const rest = loc.slice(bar + 1);
+    let cur = id ? document.getElementById(id) : container;
+    if (cur && id && !container.contains(cur)) cur = null;
+    if (cur && rest) {
+      const steps = rest.split('.');
+      for (let i = 0; i < steps.length && cur; i++) {
+        cur = cacheChildren(cur)[Number(steps[i])] || null;
+      }
+    }
+    memo.set(loc, cur || null);
+    return cur || null;
+  }
+
+  /**
+   * 本文の版と形（改正などで変わっていないか）を表す短い文字列。算用数字化の進み具合には左右されない
+   * @param {Element} container
+   * @returns {string}
+   */
+  function definitionFingerprint(container) {
+    const revEl = document.querySelector('.revisionid');
+    const rev = revEl ? revEl.textContent.replace(/\s+/g, '') : '';
+    const leaves = ext.collectLeafBlocks ? ext.collectLeafBlocks(container).length : 0;
+    const targets = container.querySelectorAll(ext.FASTRENDER_TARGET_SELECTOR || '._div_Article, .Article');
+    let hash = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const id = targets[i].id || '';
+      for (let k = 0; k < id.length; k++) hash = (hash * 31 + id.charCodeAt(k)) | 0;
+      hash = (hash * 31 + 124) | 0;
+    }
+    return `${rev}#${leaves}#${targets.length}#${hash}`;
+  }
+
+  /**
+   * 範囲を保存用の形にする
+   * @param {Object} scope
+   * @returns {Array|number}
+   */
+  function encodeScope(scope) {
+    if (!scope || scope.kind === 'global') return 0;
+    if (scope.kind === 'group') return ['g', scope.group, scope.label || ''];
+    if (scope.kind === 'articles') return ['a', Array.from(scope.ids), scope.label || ''];
+    return null;
+  }
+
+  function decodeScope(enc) {
+    if (enc === 0) return { kind: 'global' };
+    if (Array.isArray(enc) && enc[0] === 'g') return { kind: 'group', group: enc[1], label: enc[2] };
+    if (Array.isArray(enc) && enc[0] === 'a') return { kind: 'articles', ids: new Set(enc[1]), label: enc[2] };
+    return null;
+  }
+
+  const scopeKeyForCache = (scope) => scope.kind === 'articles' ? Array.from(scope.ids).join(',') : scope.kind + ':' + (scope.group || '');
+
+  /**
+   * 抽出結果を保存用の形にする（要素を位置に置き換える）。置き換えられない要素があれば null
+   * @param {Object[]} list - 文書順に並べ、index を振った定義
+   * @param {Array<[Element, Object]>} declList - [文, 宣言の位置]
+   * @param {Array<[Element, Object, Element]>} cellList - [1 列目, 定義, 号]
+   * @param {Element} container
+   * @returns {Object|null}
+   */
+  function serializeDefinitionResult(list, declList, cellList, container) {
+    try {
+      const memo = new Map();
+      const loc = (el) => locateForCache(el, container, memo);
+      const defs = [];
+      for (let i = 0; i < list.length; i++) {
+        const d = list[i];
+        const scope = encodeScope(d.scope);
+        const el = loc(d.element);
+        const block = loc(d.block);
+        if (scope === null || !el || !block) return null;
+        defs.push([d.term, d.source || '', el, block, d.leadOnly ? 1 : 0, scope, d.after ? 1 : 0, d.afterOffset || 0, d.pattern || 0]);
+      }
+      const decl = [];
+      for (let i = 0; i < declList.length; i++) {
+        const [block, site] = declList[i];
+        const b = loc(block);
+        if (!b || !(site.def.index >= 0)) return null;
+        decl.push([b, site.start, site.end, site.def.index]);
+      }
+      const cells = [];
+      for (let i = 0; i < cellList.length; i++) {
+        const [termEl, def, item] = cellList[i];
+        const t = loc(termEl);
+        const it = loc(item);
+        if (!t || !it || !(def.index >= 0)) return null;
+        cells.push([t, def.index, it]);
+      }
+      return { defs, decl, cells };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /**
+   * 保存用の形から抽出結果を組み立てる（位置を要素に戻す）。戻せない要素があれば null
+   * @param {Object} data
+   * @param {Element} container
+   * @returns {{defsByTerm: Map, list: Object[], termCells: WeakMap, termCellBlocks: WeakSet, declSites: WeakMap}|null}
+   */
+  function deserializeDefinitionResult(data, container) {
+    if (!data || !Array.isArray(data.defs) || !Array.isArray(data.decl) || !Array.isArray(data.cells)) return null;
+    const memo = new Map();
+    const el = (l) => resolveCacheLocator(l, container, memo);
+    const list = [];
+    const defsByTerm = new Map();
+    for (let i = 0; i < data.defs.length; i++) {
+      const [term, source, elLoc, blockLoc, leadOnly, scopeEnc, afterIsBlock, afterOffset, pattern] = data.defs[i];
+      const element = el(elLoc);
+      const block = el(blockLoc);
+      const scope = decodeScope(scopeEnc);
+      if (!element || !block || !scope || typeof term !== 'string') return null;
+      const def = {
+        term, index: i, source, element, block, leadOnly: !!leadOnly, scope, scopeKey: scopeKeyForCache(scope),
+        after: afterIsBlock ? block : null, afterOffset, pattern
+      };
+      list.push(def);
+      const arr = defsByTerm.get(term);
+      if (arr) arr.push(def); else defsByTerm.set(term, [def]);
+    }
+    const declSitesMap = new WeakMap();
+    for (let i = 0; i < data.decl.length; i++) {
+      const [blockLoc, start, end, idx] = data.decl[i];
+      const block = el(blockLoc);
+      const def = list[idx];
+      if (!block || !def) return null;
+      const site = { start, end, def };
+      const sites = declSitesMap.get(block);
+      if (sites) sites.push(site); else declSitesMap.set(block, [site]);
+    }
+    const cellsMap = new WeakMap();
+    const cellBlocks = new WeakSet();
+    for (let i = 0; i < data.cells.length; i++) {
+      const [termLoc, idx, itemLoc] = data.cells[i];
+      const termEl = el(termLoc);
+      const item = el(itemLoc);
+      const def = list[idx];
+      if (!termEl || !item || !def) return null;
+      cellsMap.set(termEl, def);
+      cellBlocks.add(item);
+    }
+    // 横書き表記変換の前に読んだ語は、変換後の形でも引けるようにする（抽出と同じ）
+    if (ext.settings && ext.settings.horizontal && ext.convertLawTextToHorizontal) {
+      Array.from(defsByTerm.keys()).forEach(term => {
+        if (!/[〇一二三四五六七八九十百千]/.test(term)) return;
+        const variant = ext.convertLawTextToHorizontal(term);
+        if (variant && variant !== term && !defsByTerm.has(variant)) defsByTerm.set(variant, defsByTerm.get(term));
+      });
+    }
+    return { defsByTerm, list, termCells: cellsMap, termCellBlocks: cellBlocks, declSites: declSitesMap };
+  }
+
+  /**
+   * 抽出結果を、定義語の印付け・ポップアップが使う形で反映する
+   * @param {{defsByTerm: Map, list: Object[], termCells: WeakMap, termCellBlocks: WeakSet, declSites: WeakMap}} result
+   */
+  function applyDefinitionResult(result) {
+    ext.definitionMap.clear();
+    result.defsByTerm.forEach((arr, term) => {
+      // 代表：法令全体に効く定義を優先し、なければ最初の定義
+      ext.definitionMap.set(term, arr.find(d => d.scope.kind === 'global') || arr[0]);
+    });
+    ext.definitionDefs = result.defsByTerm;
+    ext.definitionList = result.list;
+    termCells = result.termCells;
+    termCellBlocks = result.termCellBlocks;
+    declSites = result.declSites;
+    defHighlightGen++;
+  }
+
+  /**
+   * 抽出結果を端末の中に保存する（古いもの・大きすぎるものは消す）
+   * @param {string} lawKey
+   * @param {boolean} horizontal
+   * @param {Object} payload
+   * @param {string} fingerprint
+   */
+  async function saveDefinitionCache(lawKey, horizontal, payload, fingerprint) {
+    const store = localStore();
+    if (!store || !lawKey) return;
+    const key = `${DEF_CACHE_PREFIX}${lawKey}:${horizontal ? 'h' : 'k'}`;
+    try {
+      const size = JSON.stringify(payload).length;
+      if (size > DEF_CACHE_MAX_ENTRY_CHARS) return;
+      const got = await store.get(DEF_CACHE_INDEX);
+      const prevIndex = (got && got[DEF_CACHE_INDEX]) || [];
+      // 同じ版で、より多くの文から抽出した保存があれば、描きかけの本文での結果で上書きしない
+      const prev = prevIndex.find(e => e && e.key === key);
+      if (prev && typeof prev.fp === 'string') {
+        const [prevRev, prevLeaves] = prev.fp.split('#');
+        const [newRev, newLeaves] = fingerprint.split('#');
+        if (prevRev === newRev && Number(prevLeaves) > Number(newLeaves)) return;
+      }
+      let index = prevIndex.filter(e => e && e.key !== key);
+      index.push({ key, size, t: Date.now(), fp: fingerprint });
+      const drop = [];
+      let total = index.reduce((a, e) => a + (e.size || 0), 0);
+      while (index.length > DEF_CACHE_MAX_ENTRIES || (total > DEF_CACHE_MAX_TOTAL_CHARS && index.length > 1)) {
+        const old = index.shift();
+        total -= old.size || 0;
+        drop.push(old.key);
+      }
+      if (drop.length) await store.remove(drop);
+      const entry = { v: DEF_CACHE_VERSION, fp: fingerprint, data: payload };
+      await store.set({ [key]: entry, [DEF_CACHE_INDEX]: index });
+
+    } catch (e) {
+      // 保存できなくても、次に開いたときにいつもどおり抽出するだけ
+      console.warn('egov-ext: Failed to save definition cache:', e);
+    }
+  }
+
+  /**
+   * 先に読み込んだ保存（法令のページ・算用数字化のオン・オフごとに 1 つ）
+   * @type {{key: string, promise: Promise<Object|null>}|null}
+   */
+  let definitionCachePrefetch = null;
+
+  /**
+   * 保存した抽出結果を、本文が描かれる前に読み込んでおく（content.js が法令のページを開いたときに呼ぶ）
+   * @param {string} [lawKey]
+   * @param {boolean} [horizontal]
+   * @returns {Promise<Object|null>}
+   */
+  function prefetchDefinitionCache(lawKey, horizontal) {
+    const store = localStore();
+    const k = lawKey || getDefinitionLawKey();
+    const h = horizontal === undefined ? Boolean(ext.settings && ext.settings.horizontal) : horizontal;
+    if (!store || !k) return Promise.resolve(null);
+    const key = `${DEF_CACHE_PREFIX}${k}:${h ? 'h' : 'k'}`;
+    if (definitionCachePrefetch && definitionCachePrefetch.key === key) return definitionCachePrefetch.promise;
+    const promise = (async () => {
+      try {
+        const got = await store.get(key);
+        return (got && got[key]) || null;
+      } catch (e) {
+        return null;
+      }
+    })();
+    definitionCachePrefetch = { key, promise };
+    return promise;
+  }
+  ext.prefetchDefinitionCache = function() {
+    if (!ext.settings || !ext.settings.global || !ext.settings.definition) return;
+    prefetchDefinitionCache();
+  };
+
+  /**
+   * 開き直した法令なら、保存した抽出結果で定義語を使えるようにする（抽出は後ろで行う）。
+   * 使えたら true。同じページで 1 度だけ試す
+   * @returns {Promise<boolean>}
+   */
+  ext.restoreDefinitionsFromCache = async function() {
+    if (!ext.settings || !ext.settings.global || !ext.settings.definition) return false;
+    const store = localStore();
+    const lawKey = getDefinitionLawKey();
+    if (!store || !lawKey) return false;
+    // 既に保存した結果を使っていて、後ろの抽出を待っているところ
+    // （抽出済みかどうかでは断らない。e-Gov は本文を何段かに分けて描くので、描きかけの本文で抽出が
+    //   済んだ後に全文がそろうことがある。抽出し直すかどうかは呼ぶ側（content.js）が決める）
+    if (restoredDefinitionCache && restoredDefinitionCache.lawKey === lawKey) return false;
+    const horizontal = Boolean(ext.settings.horizontal);
+    const key = `${DEF_CACHE_PREFIX}${lawKey}:${horizontal ? 'h' : 'k'}`;
+    const startGen = definitionGeneration;
+    const container = ext.getLawContainer ? ext.getLawContainer() : null;
+    if (!container) return false;
+    // 保存の読み込みは、本文が描かれる前に始めてある（prefetchDefinitionCache）。ここで初めて読むと、
+    // 返事を待つ間に Chrome の長い処理（アクセシビリティ機能が有効なときの約 10 秒の固まり）が始まり、
+    // 定義語の印がその後まで遅れることがあるため
+    const entry = await prefetchDefinitionCache(lawKey, horizontal);
+    if (!entry || entry.v !== DEF_CACHE_VERSION || !entry.data) return false;
+    // 読んでいる間に法令・設定・本文が変わっていたら使わない
+    if (startGen !== definitionGeneration || getDefinitionLawKey() !== lawKey ||
+        !ext.settings.definition || Boolean(ext.settings.horizontal) !== horizontal) return false;
+    if (entry.fp !== definitionFingerprint(container)) return false;
+    const result = deserializeDefinitionResult(entry.data, container);
+    if (!result) return false;
+    applyDefinitionResult(result);
+    restoredDefinitionCache = { lawKey, horizontal, json: JSON.stringify(entry.data), list: result.list };
+    ext.log('Definitions restored from cache:', result.list.length);
+    return true;
+  };
+
   /**
    * e-Govの法令本文から定義語および定義文・出典番号を抽出し、メモリ上に保持する関数（非同期チャンク分割版）
    * @returns {Promise<void>}
@@ -991,6 +1361,7 @@ window.egovExt = window.egovExt || {};
 
     const startGen = definitionGeneration;
     ext.definitionExtractionCompleted = false;
+    let extractionResultChanged = true;
     const selfPromise = (async () => {
       try {
         // 横書き表記変換（分割して少しずつ進む）が終わってから読む。途中で読むと、変換前の
@@ -1013,6 +1384,9 @@ window.egovExt = window.egovExt || {};
         const newTermCellBlocks = new WeakSet();
         const newDeclSites = new WeakMap();
         const seen = new WeakMap();
+        // 抽出結果を保存するために、宣言の位置と 2 列の定義の 1 列目を一覧でも控える（WeakMap は列挙できない）
+        const declList = [];
+        const cellList = [];
 
         const addDefinition = (term, data) => {
           // 同じ箇所・同じ範囲の同じ語は 1 つにまとめる（同じ括弧が 2 つの形に当たる等）
@@ -1075,6 +1449,7 @@ window.egovExt = window.egovExt || {};
             const sites = newDeclSites.get(block);
             const site = { start: d.start + 1, end: d.end - 1, def };
             if (sites) sites.push(site); else newDeclSites.set(block, [site]);
+            declList.push([block, site]);
           }
         }, 150, { readOnly: true });
         if (state1 && state1.cancelled) {
@@ -1146,6 +1521,7 @@ window.egovExt = window.egovExt || {};
           if (firstDef) {
             newTermCells.set(cols.termEl, firstDef);
             newTermCellBlocks.add(item);
+            cellList.push([cols.termEl, firstDef, item]);
           }
         }, 150, { readOnly: true });
         if (state2 && state2.cancelled) {
@@ -1170,17 +1546,27 @@ window.egovExt = window.egovExt || {};
           });
         }
 
-        ext.definitionMap.clear();
-        defsByTerm.forEach((arr, term) => {
-          // 代表：法令全体に効く定義を優先し、なければ最初の定義
-          ext.definitionMap.set(term, arr.find(d => d.scope.kind === 'global') || arr[0]);
-        });
-        ext.definitionDefs = defsByTerm;
-        ext.definitionList = list;
-        termCells = newTermCells;
-        termCellBlocks = newTermCellBlocks;
-        declSites = newDeclSites;
-        defHighlightGen++;
+        // 保存した抽出結果で先に印を付けていたなら、同じ結果のときは付け直さない（違えば差し替えて付け直す）
+        const horizontalOn = Boolean(ext.settings && ext.settings.horizontal);
+        const payload = serializeDefinitionResult(list, declList, cellList, container);
+        const payloadJson = payload ? JSON.stringify(payload) : null;
+        const sameAsRestored = Boolean(restoredDefinitionCache && payloadJson &&
+          restoredDefinitionCache.lawKey === currentLawKey && restoredDefinitionCache.horizontal === horizontalOn &&
+          restoredDefinitionCache.json === payloadJson && ext.definitionList === restoredDefinitionCache.list);
+        extractionResultChanged = !sameAsRestored;
+        if (!sameAsRestored) {
+          applyDefinitionResult({ defsByTerm, list, termCells: newTermCells, termCellBlocks: newTermCellBlocks, declSites: newDeclSites });
+        }
+        // 開き直したときに使い回すため、端末の中に保存する（保存済みと同じなら書かない）。
+        // 定義が 0 件の結果（本文がまだ描かれていない）は保存しない
+        const usedRestored = sameAsRestored;
+        if (payload && list.length > 0 && !(restoredDefinitionCache && restoredDefinitionCache.json === payloadJson)) {
+          saveDefinitionCache(currentLawKey, horizontalOn, payload, definitionFingerprint(container));
+        }
+        restoredDefinitionCache = null;
+        // 先に読み込んだ保存は、使えたか全文の結果を保存したらもう要らない（大きな法令で 1MB 前後あるので手放す）。
+        // 描きかけの本文での抽出の後は手放さない（全文がそろったときに、読み直しを待たずに使うため）
+        if (usedRestored || list.length > 0) definitionCachePrefetch = null;
 
         ext.definitionExtractionCompleted = true;
         ext.extractedLawId = currentLawId;
@@ -1191,6 +1577,7 @@ window.egovExt = window.egovExt || {};
         // 政令・省令なら、親の法律の定義語を後から足す（自分の定義語の表示は待たせない）
         definitionGeneration++;
         scheduleParentDefinitions(definitionGeneration, currentLawId, container);
+        return { changed: extractionResultChanged };
       } finally {
         paragraphCountCache = null;
         if (ext.definitionExtractionPromise === selfPromise) {
@@ -2358,6 +2745,7 @@ window.egovExt = window.egovExt || {};
     if (ext.definitionTooltip) {
       ext.definitionTooltip.hide(true);
     }
+    restoredDefinitionCache = null;
     // Highlight 方式の印と、マウス位置から引くための対応表を外す
     defLayer.clear();
     defNodeMarks = new WeakMap();

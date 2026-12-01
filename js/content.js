@@ -889,6 +889,15 @@ window.egovExt = window.egovExt || {};
       }
     }
 
+    // 開き直した法令で使い回す定義語の抽出結果を、本文が描かれる前に読み込んでおく（js/definition.js）
+    if (ext.settings.definition && ext.prefetchDefinitionCache) {
+      try {
+        ext.prefetchDefinitionCache();
+      } catch (e) {
+        console.error("egov-ext: Error prefetching definition cache:", e);
+      }
+    }
+
     // 被引用は e-Gov への問い合わせの待ちが長い（大きな法令で数秒）ので、本文の加工や定義語の抽出を待たずに始める。
     // 後の「被引用（引用元）表示機能」でもう一度呼ばれても、取得中・取得済みの条文は取り直さない
     if (!skipTextTransforms && ext.settings.citation && ext.enableCitations) {
@@ -946,6 +955,7 @@ window.egovExt = window.egovExt || {};
           }
           const shouldExtract = forceReset || lawChanged || !ext.definitionExtractionCompleted ||
             ext.extractedLawId !== currentLawId || ext.extractedLawKey !== currentLawKey || zeroDefGrew;
+          let extractInBackground = false;
           if (shouldExtract) {
             if (forceReset || lawChanged) {
               ext.definitionExtractionCompleted = false;
@@ -954,7 +964,11 @@ window.egovExt = window.egovExt || {};
             if (ext.globalDOMObserver) {
               ext.reconnectDOMObserver();
             }
-            await ext.extractDefinitionsAsync();
+            // 開き直した法令なら、保存した抽出結果ですぐ印を付ける（抽出は後ろで行い、結果が違えば付け直す）
+            const restored = ext.restoreDefinitionsFromCache ? await ext.restoreDefinitionsFromCache() : false;
+            if (!restored) {
+              await ext.extractDefinitionsAsync();
+            }
             const currentKeyNow = (ext.getLawPageKey ? ext.getLawPageKey(window.location.href) : ext.getLawIdFromUrl(window.location.href)) || '';
             if (
               runId !== dynamicContentRunId ||
@@ -968,9 +982,20 @@ window.egovExt = window.egovExt || {};
             if (ext.globalDOMObserver) {
               ext.globalDOMObserver.disconnect();
             }
+            extractInBackground = restored;
           }
           if (ext.settings.definition) {
             ext.enableDefinitionHighlighting();
+          }
+          if (extractInBackground) {
+            // 後ろで抽出し直し、保存した結果と違えば付け直す
+            const keyAtStart = currentLawKey;
+            ext.extractDefinitionsAsync().then((res) => {
+              const keyNow = (ext.getLawPageKey ? ext.getLawPageKey(window.location.href) : ext.getLawIdFromUrl(window.location.href)) || '';
+              if (res && res.changed && ext.settings.global && ext.settings.definition && keyNow === keyAtStart) {
+                ext.enableDefinitionHighlighting();
+              }
+            }).catch((e) => console.error("egov-ext: Error re-extracting definitions:", e));
           }
         } catch (e) {
           console.error("egov-ext: Error enabling definition highlighting:", e);

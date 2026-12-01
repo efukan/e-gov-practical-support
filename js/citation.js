@@ -191,6 +191,17 @@ window.egovExt = window.egovExt || {};
   };
 
   /**
+   * 条文プレビューの保存（算用数字化した後の文字で作ったもの）を捨てる。
+   * 算用数字化のオン・オフを、本文を巻き戻さずに切り替えたときに content.js が呼ぶ（ボタンや被引用データはそのまま）
+   */
+  ext.clearCitationPreviewCache = function() {
+    previewCacheGeneration++;
+    ext.citationPreviewCache.clear();
+    ext.citationXmlCache.clear();
+    inFlightFetches.clear();
+  };
+
+  /**
    * 追加した被引用ボタンやポップアップを画面から消去し、機能を完全に停止する関数
    */
   ext.disableCitations = function(options = {}) {

@@ -159,6 +159,24 @@ window.egovExt = window.egovExt || {};
   }
 
   /**
+   * 本文で書き換えたテキストノード（書き換える前の文字は node._egov_origText に持つ）。
+   * 算用数字化はテキストノードの文字を変えるだけなので、オフにするときはここから文字だけを戻せばよく、
+   * 本文全体の HTML を置き換えなくて済む（要素を作り直さないので、アクセシビリティ機能が有効でも速い）
+   * @type {Set<Text>}
+   */
+  let convertedTextNodes = new Set();
+
+  /**
+   * テキストノードを書き換える前に、元の文字を覚えておく（同じノードは最初の 1 回だけ）
+   * @param {Text} node
+   */
+  function rememberOriginalText(node) {
+    if (node._egov_origText !== undefined) return;
+    node._egov_origText = node.nodeValue;
+    convertedTextNodes.add(node);
+  }
+
+  /**
    * 横書き表記変換（全角算用数字＆半角かっこ号見出し）をDOMに適用する関数（非同期チャンク分割版）
    * @param {HTMLElement|null} [targetContainer=null] - 適用対象のDOMコンテナ
    */
@@ -513,6 +531,7 @@ window.egovExt = window.egovExt || {};
               if (isBlockInSidebar && ch._originalText === undefined) {
                 ch._originalText = oldVal;
               }
+              rememberOriginalText(ch);
               ch.nodeValue = newVal;
               mutated = true;
             }
@@ -586,6 +605,7 @@ window.egovExt = window.egovExt || {};
             ext.saveOriginalHTML(el);
             saved = true;
           }
+          rememberOriginalText(node);
           node.nodeValue = newVal;
           mutated = true;
         }
@@ -601,6 +621,7 @@ window.egovExt = window.egovExt || {};
             if (ext.saveOriginalHTML && nextNode.parentNode) {
               ext.saveOriginalHTML(nextNode.parentNode);
             }
+            rememberOriginalText(nextNode);
             nextNode.nodeValue = nextNode.nodeValue.replace(/^[　 ]+/, '');
           }
         }
@@ -641,6 +662,7 @@ window.egovExt = window.egovExt || {};
             ext.saveOriginalHTML(el);
             saved = true;
           }
+          rememberOriginalText(node);
           node.nodeValue = newVal;
           mutated = true;
         }
@@ -657,14 +679,37 @@ window.egovExt = window.egovExt || {};
 
   /**
    * 横書き表記変換を解除する関数。
-   * 進行中タスクの停止と、サイドバーのテキストのインプレース復元のみを行う。
+   * 進行中タスクの停止と、サイドバーのテキストのインプレース復元を行う。
+   * options.inPlace のときは本文の文字もその場で戻す（括弧・接続詞・定義語が Highlight で本文の DOM を変えないとき）。
    * 本文側の DOM の巻き戻しは content.js が3機能ぶんをまとめて1回だけ実行する。
    */
-  ext.removeHorizontalConversion = function() {
+  ext.removeHorizontalConversion = function(options = {}) {
     ext.cancelTask('horizontal_leaf');
     ext.cancelTask('horizontal_side');
     ext.cancelTask('horizontal_item');
     ext.cancelTask('horizontal_para');
+
+    // 本文の書き換えた文字を、その場で元に戻す（inPlace のとき。そうでなければ content.js が HTML ごと巻き戻す）
+    const nodes = convertedTextNodes;
+    convertedTextNodes = new Set();
+    nodes.forEach(node => {
+      if (options && options.inPlace && node.isConnected && node._egov_origText !== undefined) {
+        node.nodeValue = node._egov_origText;
+      }
+      node._egov_origText = undefined;
+      const parent = node.parentElement;
+      if (parent) {
+        // 次に算用数字化をオンにしたとき、変換済みとして飛ばさないようにする
+        const block = parent.closest ? parent.closest('*') : parent;
+        for (let el = block; el && el !== document.body; el = el.parentElement) {
+          if (el._egov_horizDone !== undefined || el._egov_itemDone !== undefined || el._egov_paraDone !== undefined) {
+            delete el._egov_horizDone;
+            delete el._egov_itemDone;
+            delete el._egov_paraDone;
+          }
+        }
+      }
+    });
 
     // 目次（サイドバー）のテキストノードをインプレースで元の表記に戻す（イベントリスナや目のアイコンの状態破壊を防ぐ）
     const sidebar = ext.deepQuerySelectorAll(document.body, ext.SIDEBAR_SELECTOR)[0];

@@ -743,12 +743,12 @@ window.egovExt = window.egovExt || {};
     // その場合、これらだけの切り替えでは本文全体の巻き戻し（算用数字も含む）と掛け直しをせず、
     // Highlight を外す・付け直すだけにする。Highlight API が使えない環境と Shadow DOM がある場合は span で書き換えるので従来どおり
     const textColorsAreHighlights = Boolean(ext.supportsTextHighlights && ext.supportsTextHighlights() && !ext.hasShadowRoots);
+    // 算用数字化は文字だけを書き換えるので、他の機能が本文の DOM を変えていなければ、文字をその場で戻せる
     const domTextSettingsChanged = !lastAppliedTextSettings ||
       lastAppliedTextSettings.lawKey !== currentLawKey ||
-      horizontalChanged ||
-      (!textColorsAreHighlights && (dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged));
+      (!textColorsAreHighlights && (horizontalChanged || dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged));
     const highlightOnlyChange = isSettingsUpdate && !lawChanged && !domTextSettingsChanged &&
-      (dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged);
+      (horizontalChanged || dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged);
     // 定義語の印を付け直すとき（オンにした・親の法律の定義の設定を変えた）は、下の定義語の処理だけを走らせる
     let rerunDefinition = false;
 
@@ -757,6 +757,22 @@ window.egovExt = window.egovExt || {};
 
     // 括弧・接続詞だけの切り替え: Highlight を外す・付け直すだけ（本文の他の加工には触れない）
     if (highlightOnlyChange && ext.checkIfLawPage()) {
+      if (horizontalChanged) {
+        try {
+          if (ext.settings.horizontal) {
+            if (ext.applyHorizontalConversion) ext.applyHorizontalConversion();
+          } else if (ext.removeHorizontalConversion) {
+            // 本文の文字をその場で戻す（括弧・接続詞の範囲は、文字の変化を見張る仕組みが引き直す）
+            ext.removeHorizontalConversion({ inPlace: true });
+          }
+          // 算用数字化した後の文字で作ったプレビューの保存を捨てる
+          if (ext.clearCitationPreviewCache) ext.clearCitationPreviewCache();
+          // マーカー・メモは付けた場所を探し直す（書き換えが終わるのを待って描き直す）
+          if (ext.settings.marker && ext.enableAnnotations) ext.enableAnnotations(true);
+        } catch (e) {
+          console.error("egov-ext: Error toggling horizontal conversion:", e);
+        }
+      }
       if (dimChanged) {
         try {
           if (ext.settings.dim) {
@@ -779,7 +795,8 @@ window.egovExt = window.egovExt || {};
           console.error("egov-ext: Error toggling conjunction highlight:", e);
         }
       }
-      if (definitionChanged || parentDefinitionChanged) {
+      // 定義語は、語の形（漢数字・算用数字）が変わるので、算用数字化の切り替えでも抽出し直す
+      if (definitionChanged || parentDefinitionChanged || (horizontalChanged && ext.settings.definition)) {
         try {
           // 印と抽出結果を外す。オンのままなら、下の定義語の処理で抽出し直して付け直す
           if (ext.disableDefinitionHighlighting) ext.disableDefinitionHighlighting();
@@ -789,6 +806,7 @@ window.egovExt = window.egovExt || {};
         rerunDefinition = !!ext.settings.definition;
       }
       lastAppliedTextSettings = Object.assign({}, lastAppliedTextSettings, {
+        horizontal: !!ext.settings.horizontal,
         dim: !!ext.settings.dim,
         conjunction: !!ext.settings.conjunction,
         definition: !!ext.settings.definition,

@@ -4297,12 +4297,48 @@ async function check(name, fn) {
     const conjLeft = ['egov-conj-and-major', 'egov-conj-and-minor', 'egov-conj-or-major', 'egov-conj-or-minor'].some(n => window.CSS.highlights.has(n));
     if (conjLeft) throw new Error('接続詞をオフにしても Highlight が残っています');
 
-    // 算用数字（横書き）の切り替えは、従来どおり巻き戻して掛け直す
+    ext.restoreAllOriginalHTML = origRestore;
+    return '括弧・接続詞の切り替えは巻き戻しなし';
+  });
+
+  await check('Highlight 方式: 算用数字のオン・オフは本文を巻き戻さず、文字をその場で戻す・変換し直す（定義語は抽出し直す）', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, realMutationObserver: true });
+    const doc = window.document;
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true, horizontal: true, definition: true });
+    await ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 700));
+    const sentence = () => doc.querySelector('#Mp-At_2-Pr_1 ._div_ParagraphSentence');
+    const converted = sentence().textContent;
+    if (!converted.includes('第３条')) throw new Error(`前提: 算用数字になっていません: ${converted.slice(0, 40)}`);
+    const sentenceEl = sentence();
+    let restoreCount = 0;
+    const origRestore = ext.restoreAllOriginalHTML;
+    ext.restoreAllOriginalHTML = function() { restoreCount++; return origRestore.apply(this, arguments); };
+    ext.citationPreviewCache.set('dummy', doc.createElement('div'));
+
     ext.settings = Object.assign({}, ext.settings, { horizontal: false });
     await ext._testContent.handleDynamicContent('settings');
-    if (restoreCount !== 1) throw new Error(`算用数字の切り替えで巻き戻しが ${restoreCount} 回（期待 1 回）`);
+    await new Promise(r => setTimeout(r, 700));
+    const reverted = sentence().textContent;
+    if (restoreCount !== 0) throw new Error(`算用数字をオフにするとき本文全体を巻き戻しました（${restoreCount} 回）`);
+    if (sentence() !== sentenceEl) throw new Error('本文の要素が作り直されました');
+    if (!reverted.includes('第三条第二項')) throw new Error(`漢数字に戻っていません: ${reverted.slice(0, 40)}`);
+    if (ext.citationPreviewCache.has('dummy')) throw new Error('プレビューの保存を捨てていません');
+    const stale = [];
+    window.CSS.highlights.forEach((h, name) => h.forEach(r => { if (!r.startContainer.isConnected || r.endOffset > r.startContainer.nodeValue.length) stale.push(name); }));
+    if (stale.length) throw new Error(`戻した後に古い範囲が残っています: ${stale.slice(0, 3).join(',')}`);
+    const brackets = Array.from(window.CSS.highlights.get('egov-bracket-1') || []).map(r => r.startContainer.nodeValue.slice(r.startOffset, r.endOffset));
+    if (!brackets.length || brackets.some(t => !/[（）()]/.test(t))) throw new Error(`戻した後の括弧の範囲が括弧を指していません: ${brackets.join('')}`);
+    const defs = Array.from(window.CSS.highlights.get('egov-def-word') || []).map(r => r.startContainer.nodeValue.slice(r.startOffset, r.endOffset));
+    if (!defs.includes('個人情報取扱事業者')) throw new Error(`戻した後に定義語の印が付いていません: ${defs.join(',')}`);
+
+    ext.settings = Object.assign({}, ext.settings, { horizontal: true });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 700));
     ext.restoreAllOriginalHTML = origRestore;
-    return '括弧・接続詞の切り替えは巻き戻しなし、算用数字の切り替えは従来どおり';
+    if (restoreCount !== 0) throw new Error(`算用数字をオンにするとき本文全体を巻き戻しました（${restoreCount} 回）`);
+    if (sentence().textContent !== converted) throw new Error(`算用数字に戻りません: ${sentence().textContent.slice(0, 40)}`);
+    return 'オフで漢数字に戻し、オンで再び算用数字に（要素は同じまま）';
   });
 
   await check('Highlight API が無い環境では、括弧の切り替えで従来どおり本文を巻き戻して掛け直す', async () => {

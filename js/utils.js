@@ -683,7 +683,8 @@ window.egovExt = window.egovExt || {};
           pending.set(block, entries);
         }
         if (ext.processingNearViewport) nearViewportBlocks.add(block);
-        scheduleTextHighlightFlush(nearViewportBlocks.has(block));
+        // 画面に出ているあたりのブロックと、いま描かれている条のブロック（高速レンダリング中）の変更はすぐ反映する
+        scheduleTextHighlightFlush(nearViewportBlocks.has(block) || (attached.has(block) && renderGateActive()));
       },
       /** このブロックに範囲を付けている（付ける予定がある）か */
       hasBlock(block) {

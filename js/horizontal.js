@@ -168,6 +168,7 @@ window.egovExt = window.egovExt || {};
 
     if (!targetContainer) {
       ext.cancelTask('horizontal_leaf');
+      ext.cancelTask('horizontal_side');
       ext.cancelTask('horizontal_item');
       ext.cancelTask('horizontal_para');
     }
@@ -461,8 +462,11 @@ window.egovExt = window.egovExt || {};
       walk(rootNode, initInTitle, initInSidebar, true);
     };
 
+    // 本文の枠（最初の枠）から集めた分の件数。目次（サイドバー）の分は後ろに続くので、文書順に並ぶのは本文の分だけ
+    let bodyLeafCount = 0;
     for (let ci = 0; ci < containers.length; ci++) {
       collectAllTargets(containers[ci]);
+      if (ci === 0) bodyLeafCount = leafBlocks.length;
     }
 
     const leafSidebarMap = new WeakMap();
@@ -543,7 +547,16 @@ window.egovExt = window.egovExt || {};
     if (targetContainer) {
       leafBlocks.forEach(processLeaf);
     } else {
-      ext.runTaskInChunks('horizontal_leaf', leafBlocks, processLeaf, 100);
+      // 本文は画面に出ているあたりから先に変換する（括弧・接続詞・定義語の範囲は変換後の文字で作りたいので、
+      // 画面内はこちらが先に済むようにする）。目次は別の分割処理で頭から
+      const bodyLeaves = containers.length > 1 ? leafBlocks.slice(0, bodyLeafCount) : leafBlocks;
+      const sideLeaves = containers.length > 1 ? leafBlocks.slice(bodyLeafCount) : [];
+      ext.runTaskInChunks('horizontal_leaf', bodyLeaves, processLeaf, 100, null, { viewportFirst: true });
+      if (sideLeaves.length) {
+        ext.runTaskInChunks('horizontal_side', sideLeaves, processLeaf, 100);
+      } else {
+        ext.cancelTask('horizontal_side');
+      }
     }
 
     // 2. 号の見出しの変換（既収集の itemTitles を利用）
@@ -649,6 +662,7 @@ window.egovExt = window.egovExt || {};
    */
   ext.removeHorizontalConversion = function() {
     ext.cancelTask('horizontal_leaf');
+    ext.cancelTask('horizontal_side');
     ext.cancelTask('horizontal_item');
     ext.cancelTask('horizontal_para');
 

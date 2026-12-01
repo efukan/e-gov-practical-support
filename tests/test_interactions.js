@@ -16,6 +16,15 @@ const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'u
 const scripts = manifest.content_scripts[0].js;
 
 async function createTestEnv(html, options = {}) {
+  // 前のテストの拡張が残している分割処理（後回し中のものを含む）を止める。
+  // スクリプトは Node の global（document は最新の環境に差し替わる）で動くので、止めないと次の環境の本文を加工してしまう
+  if (global.__lastTestExt) {
+    try {
+      const prev = global.__lastTestExt;
+      if (prev.settings) prev.settings = Object.assign({}, prev.settings, { global: false });
+      if (prev.cancelAllTasks) prev.cancelAllTasks();
+    } catch (e) {}
+  }
   const pageUrl = options.url || 'https://laws.e-gov.go.jp/law/415AC0000000057';
   const dom = new JSDOM(html, { url: pageUrl, pretendToBeVisual: true });
   const { window } = dom;
@@ -117,6 +126,7 @@ async function createTestEnv(html, options = {}) {
 
   // content.js の init() の非同期完了（loadSettings -> applySettings）を待機
   await new Promise(r => setTimeout(r, 30));
+  global.__lastTestExt = window.egovExt;
 
   return { dom, window, ext: window.egovExt };
 }
@@ -3233,7 +3243,8 @@ async function check(name, fn) {
     const restoredTitle1 = window.document.querySelector('#Mp-At_1 ._div_ArticleTitle span').textContent;
     const remaining = window.document.querySelectorAll('.egov-ext-dimmed-text, [class*="egov-conj"], [class*="egov-definition"]').length;
     if (restoredTitle1 !== '第1条' || remaining !== 0) {
-      throw new Error(`復元不完全: title=${restoredTitle1}, remaining=${remaining}`);
+      const sample = Array.from(window.document.querySelectorAll('.egov-ext-dimmed-text, [class*="egov-conj"], [class*="egov-definition"]')).slice(0, 3).map(e => e.className + '@' + (e.closest('[id]') || {}).id);
+      throw new Error(`復元不完全: title=${restoredTitle1}, remaining=${remaining} ${JSON.stringify(sample)} active=${JSON.stringify(Object.keys(ext.activeTasks).filter(k => ext.activeTasks[k]))}`);
     }
     return `200条完走（dim=${dimCount}, conj=${conjCount}, def=${defCount}, backref=${backrefBtn.textContent}）＆復元確認`;
   });
@@ -3953,6 +3964,67 @@ async function check(name, fn) {
     });
     if (order2.join(',') !== '0,1,2,3,4,5,6,7,8,9') throw new Error(`少ない件数で順番が変わりました: ${order2.join(',')}`);
     return '位置不明・少数件では文書順';
+  });
+
+  await check('runTaskInChunks deferWhile: 画面に出ているあたりを済ませたら、譲る相手が終わるまで画面外の分を後回しにする', async () => {
+    const blocksHtml = Array.from({ length: 800 }, (_, i) => `<div class="_div_ParagraphSentence">本文${i}</div>`).join('');
+    const html = `<!DOCTYPE html><html><body><div class="main-content"><section id="revision"><div class="LawBody">${blocksHtml}</div></section></div></body></html>`;
+    const { window, ext } = await createTestEnv(html);
+    const doc = window.document;
+    const items = Array.from(doc.querySelectorAll('._div_ParagraphSentence'));
+    const sec = doc.getElementById('revision');
+    sec.getBoundingClientRect = () => ({ top: 100, bottom: 800, left: 300, right: 1300, width: 1000, height: 700, x: 300, y: 100 });
+    ext.getLawScrollContainer = () => sec;
+    doc.elementFromPoint = () => items[400];
+    let busy = true;
+    const processedWhileBusy = [];
+    const order = [];
+    const done = new Promise((resolve) => {
+      ext.runTaskInChunks('deferTest', items, (el) => {
+        const idx = items.indexOf(el);
+        order.push(idx);
+        if (busy) processedWhileBusy.push(idx);
+      }, 10, resolve, { viewportFirst: true, deferWhile: () => busy });
+    });
+    await new Promise(r => setTimeout(r, 300));
+    const whileBusy = processedWhileBusy.length;
+    busy = false;
+    await done;
+    if (order.length !== 800 || new Set(order).size !== 800) throw new Error(`全件を1回ずつ処理していません（${order.length} 件）`);
+    if (whileBusy < 100 || whileBusy > 140) throw new Error(`譲っている間に処理した件数が ${whileBusy}（画面に出ているあたりの約 120 件のはず）`);
+    if (processedWhileBusy.some(i => i < 394 || i > 394 + 140)) throw new Error('譲っている間に画面外の要素を処理しました');
+    return `譲っている間は画面のあたりの ${whileBusy} 件だけ、その後に残り`;
+  });
+
+  await check('Highlight の層: 画面に出ているあたりで付けた範囲は、反映の間隔を待たずにすぐ反映する', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true });
+    const doc = window.document;
+    const t1 = doc.createTextNode('あいうえお');
+    const t2 = doc.createTextNode('かきくけこ');
+    const b1 = doc.createElement('div'); b1.appendChild(t1);
+    const b2 = doc.createElement('div'); b2.appendChild(t2);
+    doc.querySelector('.LawBody').append(b1, b2);
+    const layer = ext.createTextHighlightLayer({ names: { 't-near': 0 }, recompute() {} });
+    const sr = (t) => new window.StaticRange({ startContainer: t, startOffset: 0, endContainer: t, endOffset: 2 });
+    // 読み込み時の処理による反映から間を空ける
+    await new Promise(r => setTimeout(r, 1200));
+    // 1 回目（間が空いているのですぐ反映される）
+    layer.setBlock(b1, [['t-near', sr(t1)]]);
+    await Promise.resolve(); await Promise.resolve();
+    if (!window.CSS.highlights.get('t-near') || window.CSS.highlights.get('t-near').size !== 1) throw new Error('1 回目が反映されていません');
+    // 2 回目（間隔内）: 画面外なら待つ
+    layer.setBlock(b2, [['t-near', sr(t2)]]);
+    await Promise.resolve(); await Promise.resolve();
+    if (window.CSS.highlights.get('t-near').size !== 1) throw new Error('画面外の範囲が間隔を待たずに反映されました');
+    // 画面に出ているあたりの処理中に付けた範囲は、すぐ反映
+    ext.processingNearViewport = true;
+    layer.setBlock(b1, [['t-near', sr(t1)], ['t-near', new window.StaticRange({ startContainer: t1, startOffset: 3, endContainer: t1, endOffset: 4 })]]);
+    ext.processingNearViewport = false;
+    await Promise.resolve(); await Promise.resolve();
+    const size = window.CSS.highlights.get('t-near').size;
+    layer.clear();
+    if (size !== 3) throw new Error(`画面に出ているあたりの範囲がすぐ反映されません（${size} 範囲）`);
+    return '画面内はすぐ、画面外は間隔を空けて反映';
   });
 
   await check('createDetachedFragment: 画面の文書の外にあるフラグメントで、本文へ入れた要素は画面の文書のものになる', async () => {

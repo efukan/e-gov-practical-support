@@ -300,7 +300,7 @@ window.egovExt = window.egovExt || {};
     if (targetContainer) {
       blocks.forEach(processDim);
     } else {
-      ext.runTaskInChunks('dim', blocks, processDim, 150, null, { viewportFirst: true });
+      ext.runTaskInChunks('dim', blocks, processDim, 150, null, { viewportFirst: true, deferWhile: ext.isTextRewriteOrExtractRunning });
     }
   };
 

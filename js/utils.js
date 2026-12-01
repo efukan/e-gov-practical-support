@@ -135,6 +135,7 @@ window.egovExt = window.egovExt || {};
    */
   ext.activeTasks = {
     horizontal_leaf: null,
+    horizontal_side: null,
     horizontal_item: null,
     horizontal_para: null,
     dim: null,
@@ -381,7 +382,31 @@ window.egovExt = window.egovExt || {};
     });
   }
 
-  function scheduleTextHighlightFlush() {
+  /**
+   * 画面に出ているあたりで範囲を付けたブロック（中身が変わって引き直すときも、すぐ反映する）
+   * @type {WeakSet<Element>}
+   */
+  let nearViewportBlocks = new WeakSet();
+  let textHighlightUrgentQueued = false;
+
+  /**
+   * 範囲の変更を反映する。urgent のとき（画面に出ているあたりの変更）は間隔を待たずに、
+   * いまの処理の塊が終わったところ（マイクロタスク）で反映する
+   * @param {boolean} [urgent=false]
+   */
+  function scheduleTextHighlightFlush(urgent = false) {
+    if (urgent) {
+      if (textHighlightUrgentQueued) return;
+      textHighlightUrgentQueued = true;
+      textHighlightFlushQueued = true;
+      const run = () => {
+        textHighlightUrgentQueued = false;
+        if (textHighlightFlushQueued) runTextHighlightFlush();
+      };
+      if (typeof queueMicrotask === 'function') queueMicrotask(run);
+      else Promise.resolve().then(run);
+      return;
+    }
     if (textHighlightFlushQueued) return;
     textHighlightFlushQueued = true;
     const interval = Math.max(TEXT_HIGHLIGHT_MIN_FLUSH_INTERVAL_MS, countTextHighlightRanges() / TEXT_HIGHLIGHT_RANGES_PER_MS);
@@ -510,7 +535,8 @@ window.egovExt = window.egovExt || {};
         } else {
           pending.set(block, entries);
         }
-        scheduleTextHighlightFlush();
+        if (ext.processingNearViewport) nearViewportBlocks.add(block);
+        scheduleTextHighlightFlush(nearViewportBlocks.has(block));
       },
       /** このブロックに範囲を付けている（付ける予定がある）か */
       hasBlock(block) {
@@ -970,6 +996,37 @@ window.egovExt = window.egovExt || {};
   const VIEWPORT_REFOCUS_INTERVAL_MS = 150;
 
   /**
+   * 起点（画面の上端あたり）から何件目までを「画面に出ているあたり」とみなすか。
+   * 1 画面に出るブロック（文・号）は多くても数十なので、余裕をみた数にする
+   * @type {number}
+   */
+  const VIEWPORT_NEAR_ITEMS = 120;
+
+  /**
+   * deferWhile で後回しにしている間、また進めてよいかを確かめる間隔（ミリ秒）
+   * @type {number}
+   */
+  const DEFER_POLL_MS = 50;
+
+  /**
+   * deferWhile で後回しにする時間の上限（ミリ秒）。先の処理が止まっていても、いずれ必ず進める
+   * @type {number}
+   */
+  const DEFER_MAX_MS = 6000;
+
+  /**
+   * 本文の文字を書き換える処理・定義語の抽出が走っているか。括弧・接続詞の画面外の分はこれが終わるまで待つ
+   * （括弧・接続詞の範囲は書き換え後の文字で作りたい。定義語の抽出は算用数字化を待ってから始まるので、
+   *   これらを先に終えると画面内の定義語の印が早く付く）
+   * @returns {boolean}
+   */
+  ext.isTextRewriteOrExtractRunning = function() {
+    const t = ext.activeTasks || {};
+    return Boolean(t.horizontal_leaf || t.horizontal_item || t.horizontal_para || t.definitionExtract ||
+      (ext.definitionExtractionPromise && !ext.definitionExtractionCompleted));
+  };
+
+  /**
    * 文書順の本文ブロック items を「いま画面に出ているあたり → その下 → 文書の頭から残り」の順に取り出す。
    * 地方税法のように加工に数秒かかる法令で、条項付きの URL で途中に着地したときやスクロールした先が、
    * 頭からの処理を待たずにすぐ加工されるようにする。どの順で取り出しても、全件を1回ずつ処理する。
@@ -984,6 +1041,9 @@ window.egovExt = window.egovExt || {};
     let low = 0;
     let dirty = true;
     let lastRefocusAt = -Infinity;
+    // 起点を決めてから取り出した件数（画面に出ているあたりを処理しているかの目安）
+    let sinceRefocus = 0;
+    let focused = false;
 
     const onScroll = () => { dirty = true; };
     const listenerOptions = { capture: true, passive: true };
@@ -1047,6 +1107,8 @@ window.egovExt = window.egovExt || {};
         const idx = lowerBoundByDocumentOrder(el);
         if (idx < 0 || idx >= n) continue;
         cursor = Math.max(0, idx - VIEWPORT_FIRST_LEAD_ITEMS);
+        sinceRefocus = 0;
+        focused = true;
         return;
       }
     };
@@ -1062,7 +1124,16 @@ window.egovExt = window.egovExt || {};
         }
         done[c] = 1;
         cursor = c + 1;
+        sinceRefocus++;
         return c;
+      },
+      /** いま取り出した要素が、画面に出ているあたりのものか */
+      isNearViewport() {
+        return focused && sinceRefocus <= VIEWPORT_NEAR_ITEMS;
+      },
+      /** 次に取り出す要素が、画面に出ているあたりのものか（スクロールで起点を求め直す前も、求め直す必要があれば true） */
+      nextIsNearViewport() {
+        return dirty || (focused && sinceRefocus < VIEWPORT_NEAR_ITEMS);
       },
       refocusIfNeeded() {
         if (!dirty) return;
@@ -1086,9 +1157,11 @@ window.egovExt = window.egovExt || {};
    * @param {Function} processFunc - 各要素に適用する個別処理関数
    * @param {number} chunkSize - 1チャンク内の処理要素数
    * @param {Function|null} onComplete - 完了時のコールバック
-   * @param {{readOnly?: boolean, viewportFirst?: boolean}|null} [options=null]
+   * @param {{readOnly?: boolean, viewportFirst?: boolean, deferWhile?: () => boolean}|null} [options=null]
    *   readOnly=true のとき MutationObserver の着脱を省略。
-   *   viewportFirst=true のとき、画面に出ているあたりの要素から先に処理する（items は文書順の本文ブロックであること）
+   *   viewportFirst=true のとき、画面に出ているあたりの要素から先に処理する（items は文書順の本文ブロックであること）。
+   *   deferWhile を渡すと（viewportFirst のときだけ）、画面に出ているあたりを済ませた後、これが true を返す間は
+   *   画面外の分を後回しにする（算用数字化・定義語の抽出など、先に済ませたい処理に譲る）
    * @returns {Object} キャンセル検知用の状態オブジェクト
    */
   ext.runTaskInChunks = function(taskName, items, processFunc, chunkSize = 150, onComplete = null, options = null) {
@@ -1110,6 +1183,7 @@ window.egovExt = window.egovExt || {};
     const finishOrder = () => {
       if (order) order.dispose();
     };
+    let deferStartedAt = null;
     function scheduleNextChunk() {
       const scheduleNext = () => runNextChunk(false);
       if ('scheduler' in window && window.scheduler && typeof window.scheduler.yield === 'function') {
@@ -1136,6 +1210,17 @@ window.egovExt = window.egovExt || {};
       // 画面がスクロールされていたら、いま見えているあたりから処理を続ける
       if (order) order.refocusIfNeeded();
 
+      // 画面外の分は、先に済ませたい処理が走っている間は後回しにする（待つのは合わせて DEFER_MAX_MS まで）
+      if (order && !isFirst && options && typeof options.deferWhile === 'function' &&
+          !order.nextIsNearViewport() && options.deferWhile()) {
+        const nowDefer = getNow();
+        if (deferStartedAt === null) deferStartedAt = nowDefer;
+        if (nowDefer - deferStartedAt < DEFER_MAX_MS) {
+          setTimeout(() => runNextChunk(false), DEFER_POLL_MS);
+          return;
+        }
+      }
+
       const enforceBudgetInFirstChunk = items.length > chunkSize;
       const now = getNow();
       const turnDeadline = acquireSharedTurnDeadline(getNow);
@@ -1153,12 +1238,29 @@ window.egovExt = window.egovExt || {};
         ext.globalDOMObserver.disconnect();
       }
 
+      // 譲る相手が走っている間は、塊の途中でも画面外の分に入ったところで止める（次の塊の頭で後回しにする）
+      const shouldPauseForDefer = (order && options && typeof options.deferWhile === 'function')
+        ? () => !order.nextIsNearViewport() && (deferStartedAt === null || getNow() - deferStartedAt < DEFER_MAX_MS) && options.deferWhile()
+        : null;
+      let pausedForDefer = false;
+
       try {
         do {
           const end = Math.min(index + chunkSize, items.length);
           let i = index;
           for (; i < end; i++) {
-            processFunc(items[order ? order.takeNext() : i]);
+            if (shouldPauseForDefer && shouldPauseForDefer()) {
+              pausedForDefer = true;
+              break;
+            }
+            if (order) {
+              const idx = order.takeNext();
+              // 画面に出ているあたりの要素を処理している間は、色の範囲をすぐ画面に反映させる（scheduleTextHighlightFlush）
+              ext.processingNearViewport = order.isNearViewport();
+              processFunc(items[idx]);
+            } else {
+              processFunc(items[i]);
+            }
             if (state.cancelled) {
               i++;
               break;
@@ -1169,7 +1271,7 @@ window.egovExt = window.egovExt || {};
             }
           }
           index = i;
-        } while (!isFirst && index < items.length && !state.cancelled && getNow() < deadline);
+        } while (!isFirst && !pausedForDefer && index < items.length && !state.cancelled && getNow() < deadline);
       } catch (err) {
         if (ext.activeTasks[taskName] === state) {
           ext.activeTasks[taskName] = null;
@@ -1179,6 +1281,7 @@ window.egovExt = window.egovExt || {};
         state.resolveDone();
         throw err;
       } finally {
+        ext.processingNearViewport = false;
         // チャンク処理終了後に監視を再開
         if (wasObserving && ext.reconnectDOMObserver) {
           ext.reconnectDOMObserver();

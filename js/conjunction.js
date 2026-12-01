@@ -226,7 +226,7 @@ window.egovExt = window.egovExt || {};
         processConjunction(blocks[i]);
       }
     } else {
-      ext.runTaskInChunks('conjunction', blocks, processConjunction, 150, null, { viewportFirst: true });
+      ext.runTaskInChunks('conjunction', blocks, processConjunction, 150, null, { viewportFirst: true, deferWhile: ext.isTextRewriteOrExtractRunning });
     }
   };
 

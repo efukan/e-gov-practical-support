@@ -4178,6 +4178,75 @@ async function check(name, fn) {
     return '印刷中は薄字だけ外れる';
   });
 
+  await check('Highlight 方式: 括弧・接続詞だけの切り替えでは本文を巻き戻さず、Highlight を外す・付け直すだけにする', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true });
+    const doc = window.document;
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true, horizontal: true, definition: true });
+    await ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 600));
+    const defSpan = doc.querySelector('.egov-definition-word');
+    if (!defSpan) throw new Error('前提: 定義語の印が付いていません');
+    if (!window.CSS.highlights.has('egov-bracket-1')) throw new Error('前提: 括弧の Highlight が登録されていません');
+    const sentenceText = doc.querySelector('#Mp-At_2-Pr_1 ._div_ParagraphSentence').textContent;
+
+    let restoreCount = 0;
+    const origRestore = ext.restoreAllOriginalHTML;
+    ext.restoreAllOriginalHTML = function() { restoreCount++; return origRestore.apply(this, arguments); };
+
+    // 括弧をオフ
+    ext.settings = Object.assign({}, ext.settings, { dim: false });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 450));
+    if (restoreCount !== 0) throw new Error(`括弧の切り替えで本文全体を巻き戻しました（${restoreCount} 回）`);
+    if (window.CSS.highlights.has('egov-bracket-1') || window.CSS.highlights.has('egov-dim')) throw new Error('括弧をオフにしても Highlight が残っています');
+    if (!window.CSS.highlights.has('egov-conj-or-major') && !window.CSS.highlights.has('egov-conj-and-minor') && doc.body.textContent.includes('又は')) {
+      throw new Error('括弧の切り替えで接続詞の Highlight まで外れました');
+    }
+    if (!defSpan.isConnected) throw new Error('括弧の切り替えで定義語の印が付け直されました（元の要素が外れています）');
+    if (doc.body.classList.contains('egov-ext-dim-active')) throw new Error('括弧をオフにしても egov-ext-dim-active が残っています');
+
+    // 括弧をオンに戻す
+    ext.settings = Object.assign({}, ext.settings, { dim: true });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 450));
+    if (restoreCount !== 0) throw new Error(`括弧をオンに戻すときに本文全体を巻き戻しました（${restoreCount} 回）`);
+    if (!window.CSS.highlights.has('egov-bracket-1')) throw new Error('括弧をオンに戻しても Highlight が登録されません');
+    if (!defSpan.isConnected) throw new Error('括弧をオンに戻すときに定義語の印が付け直されました');
+    if (doc.querySelector('#Mp-At_2-Pr_1 ._div_ParagraphSentence').textContent !== sentenceText) throw new Error('本文の文字（算用数字化など）が変わりました');
+
+    // 接続詞をオフ → 巻き戻さない
+    ext.settings = Object.assign({}, ext.settings, { conjunction: false });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 450));
+    if (restoreCount !== 0) throw new Error(`接続詞の切り替えで本文全体を巻き戻しました（${restoreCount} 回）`);
+    const conjLeft = ['egov-conj-and-major', 'egov-conj-and-minor', 'egov-conj-or-major', 'egov-conj-or-minor'].some(n => window.CSS.highlights.has(n));
+    if (conjLeft) throw new Error('接続詞をオフにしても Highlight が残っています');
+
+    // 算用数字（横書き）の切り替えは、従来どおり巻き戻して掛け直す
+    ext.settings = Object.assign({}, ext.settings, { horizontal: false });
+    await ext._testContent.handleDynamicContent('settings');
+    if (restoreCount !== 1) throw new Error(`算用数字の切り替えで巻き戻しが ${restoreCount} 回（期待 1 回）`);
+    ext.restoreAllOriginalHTML = origRestore;
+    return '括弧・接続詞の切り替えは巻き戻しなし、算用数字の切り替えは従来どおり';
+  });
+
+  await check('Highlight API が無い環境では、括弧の切り替えで従来どおり本文を巻き戻して掛け直す', async () => {
+    const { window, ext } = await createTestEnv(SAMPLE_LAW_HTML);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true });
+    await ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 400));
+    if (!window.document.querySelector('.egov-ext-bracket')) throw new Error('前提: span 方式の括弧がありません');
+    let restoreCount = 0;
+    const origRestore = ext.restoreAllOriginalHTML;
+    ext.restoreAllOriginalHTML = function() { restoreCount++; return origRestore.apply(this, arguments); };
+    ext.settings = Object.assign({}, ext.settings, { dim: false });
+    await ext._testContent.handleDynamicContent('settings');
+    ext.restoreAllOriginalHTML = origRestore;
+    if (restoreCount !== 1) throw new Error(`巻き戻しが ${restoreCount} 回（期待 1 回）`);
+    if (window.document.querySelector('.egov-ext-bracket')) throw new Error('括弧をオフにしても span が残っています');
+    return 'span 方式では従来どおり巻き戻す';
+  });
+
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {
     const { window, ext } = await createTestEnv(HL_LAW_HTML, { highlightApi: true });
     ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true });

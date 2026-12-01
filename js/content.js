@@ -702,16 +702,52 @@ window.egovExt = window.egovExt || {};
 
     const isSettingsUpdate = resetMode === 'settings';
     const horizontalChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.horizontal !== !!ext.settings.horizontal);
-    const textSettingsChanged = !lastAppliedTextSettings ||
+    const dimChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.dim !== !!ext.settings.dim);
+    const conjunctionChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.conjunction !== !!ext.settings.conjunction);
+    // 括弧・接続詞は CSS Custom Highlight API で色を付けるので本文の DOM を変えない（js/dim.js・js/conjunction.js）。
+    // その場合、この2つだけの切り替えでは本文全体の巻き戻し（算用数字・定義語の印も含む）と掛け直しをせず、
+    // Highlight を外す・付け直すだけにする。Highlight API が使えない環境と Shadow DOM がある場合は span で書き換えるので従来どおり
+    const textColorsAreHighlights = Boolean(ext.supportsTextHighlights && ext.supportsTextHighlights() && !ext.hasShadowRoots);
+    const domTextSettingsChanged = !lastAppliedTextSettings ||
       lastAppliedTextSettings.lawKey !== currentLawKey ||
       horizontalChanged ||
-      lastAppliedTextSettings.dim !== !!ext.settings.dim ||
-      lastAppliedTextSettings.conjunction !== !!ext.settings.conjunction ||
+      (!textColorsAreHighlights && (dimChanged || conjunctionChanged)) ||
       lastAppliedTextSettings.definition !== !!ext.settings.definition ||
       (!!ext.settings.definition && lastAppliedTextSettings.parentDefinition !== (ext.settings.parentDefinition !== false));
+    const highlightOnlyChange = isSettingsUpdate && !lawChanged && !domTextSettingsChanged && (dimChanged || conjunctionChanged);
 
-    const forceReset = resetMode === true || (isSettingsUpdate && textSettingsChanged);
-    const skipTextTransforms = isSettingsUpdate && !textSettingsChanged && !lawChanged;
+    const forceReset = resetMode === true || (isSettingsUpdate && domTextSettingsChanged);
+    const skipTextTransforms = isSettingsUpdate && !domTextSettingsChanged && !lawChanged;
+
+    // 括弧・接続詞だけの切り替え: Highlight を外す・付け直すだけ（本文の他の加工には触れない）
+    if (highlightOnlyChange && ext.checkIfLawPage()) {
+      if (dimChanged) {
+        try {
+          if (ext.settings.dim) {
+            if (ext.enableDimParentheses) ext.enableDimParentheses();
+          } else if (ext.disableDimParentheses) {
+            ext.disableDimParentheses();
+          }
+        } catch (e) {
+          console.error("egov-ext: Error toggling dim parentheses:", e);
+        }
+      }
+      if (conjunctionChanged) {
+        try {
+          if (ext.settings.conjunction) {
+            if (ext.enableConjunctionHighlight) ext.enableConjunctionHighlight();
+          } else if (ext.disableConjunctionHighlight) {
+            ext.disableConjunctionHighlight();
+          }
+        } catch (e) {
+          console.error("egov-ext: Error toggling conjunction highlight:", e);
+        }
+      }
+      lastAppliedTextSettings = Object.assign({}, lastAppliedTextSettings, {
+        dim: !!ext.settings.dim,
+        conjunction: !!ext.settings.conjunction
+      });
+    }
 
     // テキスト加工の再走査が必要な場合のみ、進行中のDOM書き換えチャンク処理タスクをキャンセル
     if (!skipTextTransforms) {

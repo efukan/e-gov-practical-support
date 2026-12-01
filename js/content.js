@@ -704,17 +704,21 @@ window.egovExt = window.egovExt || {};
     const horizontalChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.horizontal !== !!ext.settings.horizontal);
     const dimChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.dim !== !!ext.settings.dim);
     const conjunctionChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.conjunction !== !!ext.settings.conjunction);
-    // 括弧・接続詞は CSS Custom Highlight API で色を付けるので本文の DOM を変えない（js/dim.js・js/conjunction.js）。
-    // その場合、この2つだけの切り替えでは本文全体の巻き戻し（算用数字・定義語の印も含む）と掛け直しをせず、
+    const definitionChanged = !!(lastAppliedTextSettings && lastAppliedTextSettings.definition !== !!ext.settings.definition);
+    const parentDefinitionChanged = !!(lastAppliedTextSettings && !!ext.settings.definition &&
+      lastAppliedTextSettings.parentDefinition !== (ext.settings.parentDefinition !== false));
+    // 括弧・接続詞・定義語の印は CSS Custom Highlight API で付けるので本文の DOM を変えない（js/dim.js・js/conjunction.js・js/definition.js）。
+    // その場合、これらだけの切り替えでは本文全体の巻き戻し（算用数字も含む）と掛け直しをせず、
     // Highlight を外す・付け直すだけにする。Highlight API が使えない環境と Shadow DOM がある場合は span で書き換えるので従来どおり
     const textColorsAreHighlights = Boolean(ext.supportsTextHighlights && ext.supportsTextHighlights() && !ext.hasShadowRoots);
     const domTextSettingsChanged = !lastAppliedTextSettings ||
       lastAppliedTextSettings.lawKey !== currentLawKey ||
       horizontalChanged ||
-      (!textColorsAreHighlights && (dimChanged || conjunctionChanged)) ||
-      lastAppliedTextSettings.definition !== !!ext.settings.definition ||
-      (!!ext.settings.definition && lastAppliedTextSettings.parentDefinition !== (ext.settings.parentDefinition !== false));
-    const highlightOnlyChange = isSettingsUpdate && !lawChanged && !domTextSettingsChanged && (dimChanged || conjunctionChanged);
+      (!textColorsAreHighlights && (dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged));
+    const highlightOnlyChange = isSettingsUpdate && !lawChanged && !domTextSettingsChanged &&
+      (dimChanged || conjunctionChanged || definitionChanged || parentDefinitionChanged);
+    // 定義語の印を付け直すとき（オンにした・親の法律の定義の設定を変えた）は、下の定義語の処理だけを走らせる
+    let rerunDefinition = false;
 
     const forceReset = resetMode === true || (isSettingsUpdate && domTextSettingsChanged);
     const skipTextTransforms = isSettingsUpdate && !domTextSettingsChanged && !lawChanged;
@@ -743,9 +747,20 @@ window.egovExt = window.egovExt || {};
           console.error("egov-ext: Error toggling conjunction highlight:", e);
         }
       }
+      if (definitionChanged || parentDefinitionChanged) {
+        try {
+          // 印と抽出結果を外す。オンのままなら、下の定義語の処理で抽出し直して付け直す
+          if (ext.disableDefinitionHighlighting) ext.disableDefinitionHighlighting();
+        } catch (e) {
+          console.error("egov-ext: Error toggling definition highlighting:", e);
+        }
+        rerunDefinition = !!ext.settings.definition;
+      }
       lastAppliedTextSettings = Object.assign({}, lastAppliedTextSettings, {
         dim: !!ext.settings.dim,
-        conjunction: !!ext.settings.conjunction
+        conjunction: !!ext.settings.conjunction,
+        definition: !!ext.settings.definition,
+        parentDefinition: ext.settings.parentDefinition !== false
       });
     }
 
@@ -834,7 +849,8 @@ window.egovExt = window.egovExt || {};
       }
     }
 
-    if (!skipTextTransforms) {
+    if (!skipTextTransforms || rerunDefinition) {
+      if (!skipTextTransforms) {
       // 横書き表記変換 (全角算用数字＆半角かっこ号見出し)
       if (ext.settings.horizontal && isLawPage && ext.applyHorizontalConversion) {
         try {
@@ -860,6 +876,7 @@ window.egovExt = window.egovExt || {};
         } catch (e) {
           console.error("egov-ext: Error enabling conjunction highlight:", e);
         }
+      }
       }
       
       // 定義語ホバー辞書＆ハイライト

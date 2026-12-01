@@ -4184,8 +4184,11 @@ async function check(name, fn) {
     ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, dim: true, conjunction: true, horizontal: true, definition: true });
     await ext._testContent.handleDynamicContent(true);
     await new Promise(r => setTimeout(r, 600));
-    const defSpan = doc.querySelector('.egov-definition-word');
-    if (!defSpan) throw new Error('前提: 定義語の印が付いていません');
+    const defHighlight = window.CSS.highlights.get('egov-def-word');
+    if (!defHighlight || defHighlight.size === 0) throw new Error('前提: 定義語の印（Highlight）が付いていません');
+    if (doc.querySelector('.egov-definition-word')) throw new Error('Highlight 方式なのに定義語の span が入りました');
+    const defRanges = Array.from(defHighlight);
+    const defKept = () => window.CSS.highlights.get('egov-def-word') === defHighlight && defRanges.every(r => defHighlight.has(r) && r.startContainer.isConnected);
     if (!window.CSS.highlights.has('egov-bracket-1')) throw new Error('前提: 括弧の Highlight が登録されていません');
     const sentenceText = doc.querySelector('#Mp-At_2-Pr_1 ._div_ParagraphSentence').textContent;
 
@@ -4202,7 +4205,7 @@ async function check(name, fn) {
     if (!window.CSS.highlights.has('egov-conj-or-major') && !window.CSS.highlights.has('egov-conj-and-minor') && doc.body.textContent.includes('又は')) {
       throw new Error('括弧の切り替えで接続詞の Highlight まで外れました');
     }
-    if (!defSpan.isConnected) throw new Error('括弧の切り替えで定義語の印が付け直されました（元の要素が外れています）');
+    if (!defKept()) throw new Error('括弧の切り替えで定義語の印が付け直されました');
     if (doc.body.classList.contains('egov-ext-dim-active')) throw new Error('括弧をオフにしても egov-ext-dim-active が残っています');
 
     // 括弧をオンに戻す
@@ -4211,7 +4214,7 @@ async function check(name, fn) {
     await new Promise(r => setTimeout(r, 450));
     if (restoreCount !== 0) throw new Error(`括弧をオンに戻すときに本文全体を巻き戻しました（${restoreCount} 回）`);
     if (!window.CSS.highlights.has('egov-bracket-1')) throw new Error('括弧をオンに戻しても Highlight が登録されません');
-    if (!defSpan.isConnected) throw new Error('括弧をオンに戻すときに定義語の印が付け直されました');
+    if (!defKept()) throw new Error('括弧をオンに戻すときに定義語の印が付け直されました');
     if (doc.querySelector('#Mp-At_2-Pr_1 ._div_ParagraphSentence').textContent !== sentenceText) throw new Error('本文の文字（算用数字化など）が変わりました');
 
     // 接続詞をオフ → 巻き戻さない
@@ -4245,6 +4248,143 @@ async function check(name, fn) {
     if (restoreCount !== 1) throw new Error(`巻き戻しが ${restoreCount} 回（期待 1 回）`);
     if (window.document.querySelector('.egov-ext-bracket')) throw new Error('括弧をオフにしても span が残っています');
     return 'span 方式では従来どおり巻き戻す';
+  });
+
+  /** 定義語の印（Highlight 方式）が付くまで本文全体を処理する */
+  const setupDefinitionHighlights = async (extraOptions = {}) => {
+    const env = await createTestEnv(SAMPLE_LAW_HTML, Object.assign({ highlightApi: true }, extraOptions));
+    env.ext.settings = Object.assign({}, env.ext.DEFAULT_SETTINGS, { global: true, definition: true, dim: true, conjunction: true, horizontal: true });
+    await env.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 600));
+    return env;
+  };
+
+  await check('定義語（Highlight 方式）: span を入れず、使っている語・定義している箇所を Highlight に登録する', async () => {
+    const { window } = await setupDefinitionHighlights();
+    const doc = window.document;
+    if (doc.querySelector('.egov-definition-word, .egov-definition-decl')) throw new Error('Highlight 方式なのに定義語の span が入りました');
+    const words = highlightTexts(window, 'egov-def-word');
+    const decls = highlightTexts(window, 'egov-def-decl');
+    if (!words.includes('個人情報取扱事業者')) throw new Error(`使っている語の範囲が想定外です: ${JSON.stringify(words)}`);
+    if (!decls.includes('個人情報取扱事業者') || !decls.includes('特定情報')) throw new Error(`定義している箇所の範囲が想定外です: ${JSON.stringify(decls)}`);
+    const p = window.CSS.highlights.get('egov-def-word').priority;
+    const pd = window.CSS.highlights.get('egov-dim') ? window.CSS.highlights.get('egov-dim').priority : -3;
+    if (!(p > pd && p < 0)) throw new Error(`優先度が想定外です: def=${p} dim=${pd}`);
+    return `使用 ${words.length}・定義箇所 ${decls.length}`;
+  });
+
+  await check('定義語（Highlight 方式）: 定義語を選択すると、その定義のポップアップが出る（キーボードの代わり）', async () => {
+    const { window, ext } = await setupDefinitionHighlights();
+    const doc = window.document;
+    const h = window.CSS.highlights.get('egov-def-word');
+    const r = Array.from(h).find(x => x.startContainer.nodeValue.slice(x.startOffset, x.endOffset) === '個人情報取扱事業者');
+    if (!r) throw new Error('前提: 使っている語の範囲がありません');
+    const D = ext._testDefinition;
+    // 語の一部だけの選択でも、語ちょうどの選択でも、その語を指す
+    const part = doc.createRange();
+    part.setStart(r.startContainer, r.startOffset + 2);
+    part.setEnd(r.startContainer, r.startOffset + 4);
+    if (!D.definitionOfSelection(part)) throw new Error('語の一部を選択しても語を指しません');
+    const wide = doc.createRange();
+    wide.setStart(r.startContainer, r.startOffset);
+    wide.setEnd(r.endContainer, Math.min(r.endContainer.nodeValue.length, r.endOffset + 1));
+    if (D.definitionOfSelection(wide)) throw new Error('語の外まで選択しているのに語を指しました');
+
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    const exact = doc.createRange();
+    exact.setStart(r.startContainer, r.startOffset);
+    exact.setEnd(r.endContainer, r.endOffset);
+    sel.addRange(exact);
+    doc.dispatchEvent(new window.Event('selectionchange'));
+    await new Promise(res => setTimeout(res, 300));
+    const tip = ext.definitionTooltip;
+    if (!tip || !tip.el.classList.contains('visible')) throw new Error('選択しても定義のポップアップが出ません');
+    if (!tip.el.textContent.includes('個人情報データベース等を事業の用に供している者')) throw new Error(`ポップアップの中身が想定外です: ${tip.el.textContent.slice(0, 80)}`);
+    // 選択を外すと閉じる
+    sel.removeAllRanges();
+    doc.dispatchEvent(new window.Event('selectionchange'));
+    await new Promise(res => setTimeout(res, 300));
+    if (tip.el.classList.contains('visible')) throw new Error('選択を外してもポップアップが閉じません');
+    return '選択で開き、選択を外すと閉じる';
+  });
+
+  await check('定義語（Highlight 方式）: マウス位置の文字が定義語なら、そのポップアップを出す', async () => {
+    const { window, ext } = await setupDefinitionHighlights();
+    const doc = window.document;
+    const h = window.CSS.highlights.get('egov-def-word');
+    const r = Array.from(h).find(x => x.startContainer.nodeValue.slice(x.startOffset, x.endOffset) === '個人情報取扱事業者');
+    // jsdom にはレイアウトが無いので、点 → 文字の位置と、文字の矩形を差し替える
+    doc.caretPositionFromPoint = (x, y) => (x < 100 ? { offsetNode: r.startContainer, offset: r.startOffset + 1 } : null);
+    const origRects = window.Range.prototype.getClientRects;
+    window.Range.prototype.getClientRects = function() { return [{ left: 0, right: 100, top: 0, bottom: 20 }]; };
+    try {
+      if (ext._testDefinition.definitionAtPoint(10, 10) === null) throw new Error('点の下の定義語を引けません');
+      if (ext._testDefinition.definitionAtPoint(10, 50) !== null) throw new Error('語の矩形の外なのに定義語を引きました');
+      const target = r.startContainer.parentElement;
+      target.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 10, clientY: 10 }));
+      await new Promise(res => setTimeout(res, 700));
+      const tip = ext.definitionTooltip;
+      if (!tip.el.classList.contains('visible')) throw new Error('マウスを乗せても定義のポップアップが出ません');
+      if (!target.classList.contains('egov-ext-def-cursor')) throw new Error('定義語の上でカーソルを変えていません');
+      // 語の外へ動かすと閉じる
+      target.dispatchEvent(new window.MouseEvent('mousemove', { bubbles: true, clientX: 300, clientY: 10 }));
+      await new Promise(res => setTimeout(res, 700));
+      if (tip.el.classList.contains('visible')) throw new Error('語の外へ動かしてもポップアップが閉じません');
+      if (target.classList.contains('egov-ext-def-cursor')) throw new Error('語の外へ動かしてもカーソルが戻りません');
+    } finally {
+      window.Range.prototype.getClientRects = origRects;
+      delete doc.caretPositionFromPoint;
+    }
+    return 'マウス位置で開き、外れると閉じる';
+  });
+
+  await check('定義語（Highlight 方式）: ポップアップ用の複製には、印を span として写す', async () => {
+    const { window, ext } = await setupDefinitionHighlights();
+    const doc = window.document;
+    const para = doc.getElementById('Mp-At_2-Pr_1');
+    const clone = para.cloneNode(true);
+    ext.copyDefinitionMarksToClone(para, clone);
+    const word = clone.querySelector('.egov-definition-word');
+    const decl = clone.querySelector('.egov-definition-decl');
+    if (!word || word.dataset.word !== '個人情報取扱事業者') throw new Error(`複製の定義語の span が想定外です: ${word && word.outerHTML}`);
+    if (!decl || decl.textContent !== '特定情報') throw new Error(`複製の定義箇所の span が想定外です: ${decl && decl.outerHTML}`);
+    if (clone.textContent !== para.textContent) throw new Error('複製の文字が変わりました');
+    if (para.querySelector('.egov-definition-word')) throw new Error('本文に span が入りました');
+    return '複製に定義語・定義箇所の span';
+  });
+
+  await check('定義語（Highlight 方式）: 定義語のオン・オフでは本文全体を巻き戻さず、印を外す・付け直すだけにする', async () => {
+    const { window, ext } = await setupDefinitionHighlights();
+    let restoreCount = 0;
+    const origRestore = ext.restoreAllOriginalHTML;
+    ext.restoreAllOriginalHTML = function() { restoreCount++; return origRestore.apply(this, arguments); };
+    const brackets = window.CSS.highlights.get('egov-bracket-1');
+    ext.settings = Object.assign({}, ext.settings, { definition: false });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 450));
+    if (window.CSS.highlights.has('egov-def-word') || window.CSS.highlights.has('egov-def-decl')) throw new Error('定義語をオフにしても印が残っています');
+    ext.settings = Object.assign({}, ext.settings, { definition: true });
+    await ext._testContent.handleDynamicContent('settings');
+    await new Promise(r => setTimeout(r, 600));
+    ext.restoreAllOriginalHTML = origRestore;
+    if (restoreCount !== 0) throw new Error(`定義語の切り替えで本文全体を巻き戻しました（${restoreCount} 回）`);
+    if (!highlightTexts(window, 'egov-def-word').includes('個人情報取扱事業者')) throw new Error('定義語をオンに戻しても印が付きません');
+    if (window.CSS.highlights.get('egov-bracket-1') !== brackets) throw new Error('定義語の切り替えで括弧の印まで付け直しました');
+    return '巻き戻しなしで外す・付け直す';
+  });
+
+  await check('定義語（Highlight 方式）: 「定義へ」で、定義している語を Highlight で光らせる', async () => {
+    const { window, ext } = await setupDefinitionHighlights();
+    const def = ext.definitionMap.get('個人情報取扱事業者');
+    if (!def || !(def.index >= 0)) throw new Error('前提: 定義が見つかりません');
+    ext.jumpToDefinition(def.index);
+    await new Promise(r => setTimeout(r, 60));
+    const flash = window.CSS.highlights.get('egov-def-flash');
+    if (!flash || flash.size === 0) throw new Error('定義している語が光りません');
+    const text = Array.from(flash).map(r => r.startContainer.nodeValue.slice(r.startOffset, r.endOffset)).join('');
+    if (text !== '個人情報取扱事業者') throw new Error(`光らせた範囲が想定外です: ${text}`);
+    return '定義箇所を光らせる';
   });
 
   await check('ポップアップ用の複製には、括弧・接続詞を span で付ける（本文の DOM・元の HTML の退避には触れない）', async () => {

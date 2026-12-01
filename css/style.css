@@ -921,6 +921,38 @@ body .egov-definition-word:focus-visible {
   background-color: var(--egov-def-bg-hover, rgba(0, 105, 92, 0.12)) !important;
 }
 
+/*
+  本文の定義語は CSS Custom Highlight API で印を付ける（js/definition.js。span を入れないので大きな法令でも速い）。
+  上の .egov-definition-word / .egov-definition-decl は、Highlight API が使えない環境とポップアップ内の複製用。
+  ::highlight では font-weight・:hover・:focus が使えないため、定義している箇所の太字は text-shadow で表し、
+  マウスを乗せたときは文字を含む要素に .egov-ext-def-cursor を付けてカーソルだけ変える。
+*/
+::highlight(egov-def-word) {
+  color: var(--egov-def-color, #00695c);
+  text-decoration: underline dotted var(--egov-def-color, #00695c);
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  background-color: var(--egov-def-bg, rgba(0, 105, 92, 0.05));
+}
+/* リンクの中の定義語は、色をリンクのままにして下線と背景だけ付ける */
+::highlight(egov-def-word-link) {
+  text-decoration: underline dotted;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 3px;
+  background-color: var(--egov-def-bg, rgba(0, 105, 92, 0.05));
+}
+::highlight(egov-def-decl) {
+  color: var(--egov-def-color, #00695c);
+  text-shadow: 0.5px 0 0 var(--egov-def-color, #00695c), -0.3px 0 0 var(--egov-def-color, #00695c);
+}
+/* 「定義へ」で移動した先の、定義している語 */
+::highlight(egov-def-flash) {
+  background-color: rgba(16, 66, 164, 0.28);
+}
+.egov-ext-def-cursor {
+  cursor: help !important;
+}
+
 /* ----- 6.5. 接続詞の色分け（又は・若しくは・並びに・及び） ----- */
 body .egov-conjunction,
 body div .egov-conjunction,
@@ -1695,6 +1727,11 @@ div.egov-ext-preview-title {
   .egov-definition-word {
     border-bottom: none !important;
     text-decoration: none !important;
+  }
+
+  ::highlight(egov-def-word),
+  ::highlight(egov-def-word-link) {
+    text-decoration: none;
   }
 
   .egov-definition-decl {

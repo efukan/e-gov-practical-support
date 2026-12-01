@@ -208,10 +208,14 @@ window.egovExt = window.egovExt || {};
                          classList.contains('SectionTitle') || classList.contains('_div_SectionTitle');
         if (isHeader) break;
 
-        clone.appendChild(current.cloneNode(true));
+        const part = current.cloneNode(true);
+        // 本文の定義語の印（Highlight）は複製に写らないので、span として写す
+        if (ext.copyDefinitionMarksToClone) ext.copyDefinitionMarksToClone(current, part);
+        clone.appendChild(part);
       }
     } else {
       clone = targetEl.cloneNode(true);
+      if (ext.copyDefinitionMarksToClone) ext.copyDefinitionMarksToClone(targetEl, clone);
     }
 
     // クローンした要素から「引用」ボタン等を確実に除去し、元本文とのID/name重複を防ぐ

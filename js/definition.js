@@ -1688,6 +1688,239 @@ window.egovExt = window.egovExt || {};
     return false;
   }
 
+  // =====================================================================
+  // 定義語の印を CSS Custom Highlight API で付ける（span を入れない）
+  //
+  // span を入れる方式は、Chrome のアクセシビリティ機能が働いていると 1 要素ごとに約 30µs かかり、
+  // 地方税法（約 3.3 万語）では印を付けるだけで約 1 秒以上かかっていた。
+  // 印が要素でなくなるので、次のように作り直している。
+  // - マウスを乗せたときのポップアップ: マウス位置の文字（caretPositionFromPoint）から、印の範囲を引く
+  // - キーボード: 定義語を選択（マウスでも Shift+矢印でも）すると、その定義のポップアップを出す
+  // - 「定義へ」で光らせるのは、定義している語の範囲（Highlight）
+  // - ポップアップに出す本文の複製には、印を span として写す（copyDefinitionMarksToClone）
+  // Highlight API が使えない環境・Shadow DOM の中は、従来の span 方式のまま
+  // =====================================================================
+
+  /**
+   * Highlight の名前と優先度。括弧の薄字（-3）・接続詞（-2）より上、マーカー・メモ（0）より下
+   * @type {Object<string, number>}
+   */
+  const DEF_HIGHLIGHT_NAMES = {
+    'egov-def-word': -1,      // 定義語（色・点線の下線・薄い背景）
+    'egov-def-word-link': -1, // リンクの中の定義語（色はリンクのまま。下線と背景だけ）
+    'egov-def-decl': -1       // 定義している箇所（色と太字）
+  };
+
+  /**
+   * テキストノード → その中の印 [{a, b, kind: 'word'|'decl', joined, inLink, occ, defIndex}]（Highlight 方式のとき）
+   * @type {WeakMap<Text, Array<Object>>}
+   */
+  let defNodeMarks = new WeakMap();
+
+  /**
+   * ブロック → 印を付けたテキストノード（引き直すときに古い印を外すため）
+   * @type {WeakMap<Element, Text[]>}
+   */
+  let defBlockMarkedNodes = new WeakMap();
+
+  /**
+   * いまの enableDefinitionHighlighting のブロック処理（ブロックの中身が変わったときの引き直しに使う）
+   * @type {((block: Element) => void)|null}
+   */
+  let currentDefBlockProcessor = null;
+
+  const defLayer = ext.createTextHighlightLayer({
+    names: DEF_HIGHLIGHT_NAMES,
+    hideWhenPrinting: ['egov-def-decl'],
+    recompute: (block) => {
+      if (!ext.settings || !ext.settings.global || !ext.settings.definition || !block.isConnected || !currentDefBlockProcessor) {
+        clearDefBlockMarks(block);
+        return;
+      }
+      delete block._egov_defGen;
+      delete block._egov_defText;
+      currentDefBlockProcessor(block);
+    }
+  });
+
+  /**
+   * ブロックの印（Highlight の範囲と、マウス位置から引くための対応表）を外す
+   * @param {Element} block
+   */
+  function clearDefBlockMarks(block) {
+    const old = defBlockMarkedNodes.get(block);
+    if (old) {
+      for (let i = 0; i < old.length; i++) defNodeMarks.delete(old[i]);
+      defBlockMarkedNodes.delete(block);
+    }
+    defLayer.setBlock(block, null);
+  }
+
+  /**
+   * ブロックの印を差し替える
+   * @param {Element} block
+   * @param {Array<[string, StaticRange]>} entries
+   * @param {Map<Text, Array<Object>>} marksByNode
+   */
+  function setDefBlockMarks(block, entries, marksByNode) {
+    const old = defBlockMarkedNodes.get(block);
+    if (old) {
+      for (let i = 0; i < old.length; i++) defNodeMarks.delete(old[i]);
+    }
+    if (marksByNode.size > 0) {
+      marksByNode.forEach((marks, node) => defNodeMarks.set(node, marks));
+      defBlockMarkedNodes.set(block, Array.from(marksByNode.keys()));
+    } else {
+      defBlockMarkedNodes.delete(block);
+    }
+    defLayer.setBlock(block, entries.length ? entries : null);
+  }
+
+  /**
+   * 定義語 1 つ（テキストノードをまたぐ語は複数の断片）を、ツールチップの基準として扱う仮の要素。
+   * ツールチップの共通基盤（tooltip.js）が使うのは getBoundingClientRect と aria 属性の付け外しだけ
+   * @param {{pieces: Array<{node: Text, a: number, b: number}>, anchor?: Object}} occ
+   * @returns {Object}
+   */
+  function anchorForOccurrence(occ) {
+    if (occ.anchor) return occ.anchor;
+    occ.anchor = {
+      nodeType: 0,
+      get isConnected() {
+        return occ.pieces.length > 0 && occ.pieces[0].node.isConnected;
+      },
+      getBoundingClientRect() {
+        const first = occ.pieces[0];
+        const last = occ.pieces[occ.pieces.length - 1];
+        try {
+          const range = document.createRange();
+          range.setStart(first.node, first.a);
+          range.setEnd(last.node, last.b);
+          return range.getBoundingClientRect();
+        } catch (e) {
+          return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
+        }
+      },
+      setAttribute() {},
+      removeAttribute() {},
+      contains() { return false; }
+    };
+    return occ.anchor;
+  }
+
+  /**
+   * 画面上の点にある定義語（Highlight 方式の印）を返す
+   * @param {number} x
+   * @param {number} y
+   * @returns {Object|null} occ
+   */
+  function definitionAtPoint(x, y) {
+    let node = null;
+    let offset = 0;
+    try {
+      if (typeof document.caretPositionFromPoint === 'function') {
+        const pos = document.caretPositionFromPoint(x, y);
+        if (pos) { node = pos.offsetNode; offset = pos.offset; }
+      } else if (typeof document.caretRangeFromPoint === 'function') {
+        const range = document.caretRangeFromPoint(x, y);
+        if (range) { node = range.startContainer; offset = range.startOffset; }
+      }
+    } catch (e) {
+      return null;
+    }
+    if (!node || node.nodeType !== 3) return null;
+    const marks = defNodeMarks.get(node);
+    if (!marks) return null;
+    for (let i = 0; i < marks.length; i++) {
+      const m = marks[i];
+      if (m.kind !== 'word' || offset < m.a || offset > m.b) continue;
+      // 文字の間の位置しか分からないので、点が語の文字の上にあるかを矩形で確かめる（行末の余白などを除く）
+      try {
+        const range = document.createRange();
+        range.setStart(node, m.a);
+        range.setEnd(node, m.b);
+        const rects = range.getClientRects();
+        for (let k = 0; k < rects.length; k++) {
+          const r = rects[k];
+          if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return m.occ;
+        }
+      } catch (e) {}
+    }
+    return null;
+  }
+
+  /**
+   * 選択している範囲が、ちょうど 1 つの定義語の中に収まっていれば、その語を返す
+   * @param {Range} range
+   * @returns {Object|null} occ
+   */
+  function definitionOfSelection(range) {
+    const find = (node, offset, isEnd) => {
+      if (!node || node.nodeType !== 3) return null;
+      const marks = defNodeMarks.get(node);
+      if (!marks) return null;
+      for (let i = 0; i < marks.length; i++) {
+        const m = marks[i];
+        if (m.kind !== 'word') continue;
+        if (isEnd ? (offset > m.a && offset <= m.b) : (offset >= m.a && offset < m.b)) return m.occ;
+      }
+      return null;
+    };
+    const a = find(range.startContainer, range.startOffset, false);
+    if (!a) return null;
+    const b = find(range.endContainer, range.endOffset, true);
+    return a === b ? a : null;
+  }
+
+  /**
+   * ポップアップに出す本文の複製へ、定義語の印を span として写す（Highlight は複製に写らないため）。
+   * cloneNode(true) した直後（複製から要素を取り除く前）に呼ぶこと。元と複製のテキストノードを同じ順に辿って対応させる
+   * @param {Node} original - 複製元
+   * @param {Node} clone - 複製
+   */
+  ext.copyDefinitionMarksToClone = function(original, clone) {
+    if (!original || !clone || typeof document.createTreeWalker !== 'function') return;
+    const walkA = document.createTreeWalker(original, NodeFilter.SHOW_TEXT);
+    const walkB = document.createTreeWalker(clone, NodeFilter.SHOW_TEXT);
+    const jobs = [];
+    if (original.nodeType === 3) {
+      if (defNodeMarks.has(original)) jobs.push([original, clone]);
+    } else {
+      while (walkA.nextNode()) {
+        if (!walkB.nextNode()) break;
+        const marks = defNodeMarks.get(walkA.currentNode);
+        if (marks) jobs.push([walkA.currentNode, walkB.currentNode]);
+      }
+    }
+    for (let j = 0; j < jobs.length; j++) {
+      const [src, dst] = jobs[j];
+      const marks = defNodeMarks.get(src).slice().sort((x, y) => x.a - y.a);
+      const text = dst.nodeValue;
+      if (!dst.parentNode || text !== src.nodeValue) continue;
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      for (let i = 0; i < marks.length; i++) {
+        const m = marks[i];
+        if (m.a < last) continue;
+        if (m.a > last) frag.appendChild(document.createTextNode(text.substring(last, m.a)));
+        const span = document.createElement('span');
+        if (m.kind === 'decl') {
+          span.className = 'egov-definition-decl';
+          if (m.defIndex >= 0) span.dataset.defIndex = String(m.defIndex);
+        } else {
+          span.className = m.joined ? 'egov-definition-word egov-definition-word--joined' : 'egov-definition-word';
+          span.dataset.word = m.occ.word;
+          if (m.occ.defIndex >= 0) span.dataset.defIndex = String(m.occ.defIndex);
+        }
+        span.textContent = text.substring(m.a, m.b);
+        frag.appendChild(span);
+        last = m.b;
+      }
+      if (last < text.length) frag.appendChild(document.createTextNode(text.substring(last)));
+      dst.parentNode.replaceChild(frag, dst);
+    }
+  };
+
   /**
    * 抽出された定義語を安全にハイライト処理する関数（非同期チャンク分割版）
    * @param {HTMLElement|null} [targetContainer=null] - 適用対象のDOMコンテナ
@@ -1708,6 +1941,10 @@ window.egovExt = window.egovExt || {};
 
     const container = targetContainer || ext.getLawContainer();
     const blocks = ext.collectLeafBlocks(container, targetContainer);
+    const canHighlight = defLayer.isEnabled();
+    if (canHighlight) {
+      ext.watchTextHighlightRoot(targetContainer ? ext.getLawContainer() : container);
+    }
 
     // 全体走査時は文書順インデックスを事前構築し、resolveDefAt 内の compareDocumentPosition を O(1) 化
     let blockOrderMap = null;
@@ -1815,13 +2052,19 @@ window.egovExt = window.egovExt || {};
 
     const processHighlight = (block) => {
       const blockText = block.textContent;
-      if (!blockText) return;
+      // Shadow DOM の中は文書のスタイル（::highlight）が届かないので span 方式にする
+      const useHighlight = canHighlight && !(ext.hasShadowRoots && block.getRootNode && block.getRootNode() !== document);
+      if (!blockText) {
+        if (useHighlight) clearDefBlockMarks(block);
+        return;
+      }
       if (block._egov_defGen === currentGen && block._egov_defText === blockText) return;
 
       const hasDecl = declSites.has(block);
       const hasTerm = hasAnyTermInText(blockText, trieRoot, headBitmap);
       const isCellDef = (!hasDecl && !hasTerm) ? (termCellBlocks.has(block) || Boolean(cellDefOfBlock(block))) : false;
       if (!hasDecl && !hasTerm && !isCellDef) {
+        if (useHighlight) clearDefBlockMarks(block);
         block._egov_defGen = currentGen;
         block._egov_defText = blockText;
         return;
@@ -1946,6 +2189,62 @@ window.egovExt = window.egovExt || {};
         }
       }
 
+      if (useHighlight) {
+        const entries = [];
+        const marksByNode = new Map();
+        const addMark = (node, mark) => {
+          let list = marksByNode.get(node);
+          if (!list) marksByNode.set(node, list = []);
+          list.push(mark);
+        };
+        const makeRange = (node, a, b) => new StaticRange({ startContainer: node, startOffset: a, endContainer: node, endOffset: b });
+        let rr = 0;
+        nodes.forEach(({ node, start: nodeStart, skip, cellDef, inLink }) => {
+          if (skip) return;
+          const text = node.nodeValue;
+          if (!text) return;
+          const nodeEnd = nodeStart + text.length;
+
+          // 2 列の定義の 1 列目：語そのものに定義している箇所の印を付ける
+          if (cellDef) {
+            const m = text.match(/^([\s　]*)([\s\S]*?)([\s　]*)$/);
+            if (!m || !m[2]) return;
+            const a = m[1].length;
+            const b = a + m[2].length;
+            entries.push(['egov-def-decl', makeRange(node, a, b)]);
+            addMark(node, { a, b, kind: 'decl', defIndex: cellDef.index });
+            return;
+          }
+
+          while (rr < ranges.length && ranges[rr].end <= nodeStart) rr++;
+          for (let q = rr; q < ranges.length && ranges[q].start < nodeEnd; q++) {
+            const range = ranges[q];
+            const a = Math.max(range.start, nodeStart) - nodeStart;
+            const b = Math.min(range.end, nodeEnd) - nodeStart;
+            if (b <= a) continue;
+            if (range.kind === 'decl') {
+              entries.push(['egov-def-decl', makeRange(node, a, b)]);
+              addMark(node, { a, b, kind: 'decl', defIndex: range.def.index });
+              continue;
+            }
+            // ノードをまたいだ語（一部がリンクの中）は、リンクの色に引っ張られず 1 語に見えるようにする
+            const joined = range.start < nodeStart || range.end > nodeEnd;
+            if (!range.occ) {
+              // 語は定義の側の形で持つ（横書き変換の前後どちらの形で本文に出ていても、同じ定義を指す）
+              range.occ = { word: range.def.term || range.term, defIndex: range.def.index, pieces: [] };
+              highlightedCount++;
+            }
+            range.occ.pieces.push({ node, a, b });
+            entries.push([(!joined && inLink) ? 'egov-def-word-link' : 'egov-def-word', makeRange(node, a, b)]);
+            addMark(node, { a, b, kind: 'word', joined, inLink, occ: range.occ });
+          }
+        });
+        setDefBlockMarks(block, entries, marksByNode);
+        block._egov_defGen = currentGen;
+        block._egov_defText = blockText;
+        return;
+      }
+
       let saved = false;
       const ensureSaved = () => {
         if (!saved && ext.saveOriginalHTML) {
@@ -2017,6 +2316,11 @@ window.egovExt = window.egovExt || {};
       block._egov_defText = blockText;
     };
 
+    // ブロックの中身が変わったときの引き直し（Highlight 方式）には、最新の処理を使う
+    if (canHighlight && (!targetContainer || !currentDefBlockProcessor)) {
+      currentDefBlockProcessor = processHighlight;
+    }
+
     if (targetContainer) {
       blocks.forEach(processHighlight);
       setupDefinitionTooltipEvents();
@@ -2050,6 +2354,12 @@ window.egovExt = window.egovExt || {};
     if (ext.definitionTooltip) {
       ext.definitionTooltip.hide(true);
     }
+    // Highlight 方式の印と、マウス位置から引くための対応表を外す
+    defLayer.clear();
+    defNodeMarks = new WeakMap();
+    defBlockMarkedNodes = new WeakMap();
+    currentDefBlockProcessor = null;
+    resetDefinitionPointerState();
   };
 
   /**
@@ -2058,11 +2368,21 @@ window.egovExt = window.egovExt || {};
    * @returns {Object|null}
    */
   function defForAnchor(target) {
-    const idx = target.dataset.defIndex;
-    if (idx !== undefined && ext.definitionList[Number(idx)] && ext.definitionList[Number(idx)].term === target.dataset.word) {
-      return ext.definitionList[Number(idx)];
+    return defForWord(target.dataset.word, target.dataset.defIndex);
+  }
+
+  /**
+   * 語と定義の番号から、それが指す定義を引く
+   * @param {string} word
+   * @param {string|number|undefined} index
+   * @returns {Object|null}
+   */
+  function defForWord(word, index) {
+    if (index !== undefined && index !== null && index !== '' && Number(index) >= 0) {
+      const def = ext.definitionList[Number(index)];
+      if (def && def.term === word) return def;
     }
-    return ext.definitionMap.get(target.dataset.word) || null;
+    return ext.definitionMap.get(word) || null;
   }
 
   /**
@@ -2090,8 +2410,56 @@ window.egovExt = window.egovExt || {};
     if (!place) return;
     if (ext.definitionTooltip) ext.definitionTooltip.hide(true);
     const mark = place.querySelector(`.egov-definition-decl[data-def-index="${index}"]`);
-    ext.fastSmoothScroll(place, { flashTarget: mark || place });
+    const declRanges = mark ? [] : declRangesIn(place, index);
+    ext.fastSmoothScroll(place, { flashTarget: mark || (declRanges.length ? flashTargetForRanges(declRanges) : place) });
   };
+
+  /**
+   * 要素の中にある、定義している箇所の印（Highlight 方式）の範囲
+   * @param {Element} place
+   * @param {number} index
+   * @returns {StaticRange[]}
+   */
+  function declRangesIn(place, index) {
+    const out = [];
+    if (typeof document.createTreeWalker !== 'function' || typeof StaticRange !== 'function') return out;
+    const walker = document.createTreeWalker(place, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const marks = defNodeMarks.get(walker.currentNode);
+      if (!marks) continue;
+      for (let i = 0; i < marks.length; i++) {
+        const m = marks[i];
+        if (m.kind === 'decl' && m.defIndex === index) {
+          out.push(new StaticRange({ startContainer: walker.currentNode, startOffset: m.a, endContainer: walker.currentNode, endOffset: m.b }));
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * ext.flashJumpTarget に渡す、範囲を光らせる仮の要素（classList の付け外しで Highlight を出し入れする）
+   * @param {StaticRange[]} ranges
+   * @returns {{classList: {add: Function, remove: Function}}}
+   */
+  function flashTargetForRanges(ranges) {
+    const toggle = (on) => {
+      if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight !== 'function') return;
+      if (on) {
+        const h = new Highlight(...ranges);
+        try { h.priority = 1; } catch (e) {}
+        CSS.highlights.set('egov-def-flash', h);
+      } else {
+        CSS.highlights.delete('egov-def-flash');
+      }
+    };
+    return {
+      classList: {
+        add: (cls) => { if (cls === 'egov-ext-jump-target') toggle(true); },
+        remove: (cls) => { if (cls === 'egov-ext-jump-target') toggle(false); }
+      }
+    };
+  }
 
   /**
    * 親の法律の定義のポップアップ。定義文はこのページに無いので、保存した文から組み立てる。
@@ -2151,8 +2519,19 @@ window.egovExt = window.egovExt || {};
       selector: '.egov-definition-word',
       tooltip: ext.definitionTooltip,
       isEnabled: () => !!(ext.settings.global && ext.settings.definition && (!ext.checkIfLawPage || ext.checkIfLawPage())),
-      resolveContent: (target) => {
-        const def = defForAnchor(target);
+      resolveContent: (target) => buildDefinitionTooltipContent(defForAnchor(target))
+    });
+
+    // Highlight 方式の印（要素が無い）は、マウス位置と選択から開く
+    bindDefinitionPointerEvents();
+  }
+
+  /**
+   * 定義語のポップアップの中身を作る
+   * @param {Object|null} def
+   * @returns {DocumentFragment|null}
+   */
+  function buildDefinitionTooltipContent(def) {
         if (def && def.parent) return buildParentDefinitionContent(def);
         if (!def || !def.element) return null;
 
@@ -2201,6 +2580,8 @@ window.egovExt = window.egovExt || {};
         body.className = 'egov-ext-tip-body';
 
         const clone = def.element.cloneNode(true);
+        // 本文の定義語の印（Highlight）は複製に写らないので、要素を取り除く前に span として写す
+        ext.copyDefinitionMarksToClone(def.element, clone);
         // クローンから引用ボタンなどの自作UI要素および元本文とのID/name重複を除去
         clone.querySelectorAll('.egov-ext-citation-btn, [class*="citation-btn"], .egov-ext-backref-btn, .egov-ext-note-flag').forEach(btn => btn.remove());
         if (clone.removeAttribute) {
@@ -2230,7 +2611,129 @@ window.egovExt = window.egovExt || {};
         }
 
         return frag;
+  }
+
+  /**
+   * いまマウスが乗っている定義語・選択している定義語（Highlight 方式）
+   */
+  let pointerOcc = null;
+  let selectionOcc = null;
+  let cursorElement = null;
+  let pointerRaf = 0;
+  let lastPointer = null;
+  let selectionTimer = null;
+  let pointerEventsBound = false;
+
+  const definitionPopupEnabled = () => !!(ext.settings && ext.settings.global && ext.settings.definition &&
+    ext.definitionTooltip && (!ext.checkIfLawPage || ext.checkIfLawPage()));
+
+  /**
+   * 定義語の上ではマウスカーソルを「？」にする（印が要素でないので、文字を含む要素に一時的にクラスを付ける）
+   * @param {Object|null} occ
+   */
+  function setDefinitionCursor(occ) {
+    const el = occ && occ.pieces.length ? occ.pieces[0].node.parentElement : null;
+    if (el === cursorElement) return;
+    if (cursorElement) cursorElement.classList.remove('egov-ext-def-cursor');
+    cursorElement = el;
+    if (el) el.classList.add('egov-ext-def-cursor');
+  }
+
+  function resetDefinitionPointerState() {
+    pointerOcc = null;
+    selectionOcc = null;
+    setDefinitionCursor(null);
+  }
+
+  /**
+   * 定義語のポップアップを、Highlight 方式の印に対して開く
+   * @param {Object} occ
+   * @param {boolean} immediate
+   */
+  function openDefinitionFor(occ, immediate) {
+    const tooltip = ext.definitionTooltip;
+    const anchor = anchorForOccurrence(occ);
+    tooltip.cancelHide();
+    if (tooltip.anchor === anchor || (!immediate && tooltip.pendingAnchor === anchor)) return;
+    ext.attachTooltip(tooltip);
+    const resolve = () => buildDefinitionTooltipContent(defForWord(occ.word, occ.defIndex));
+    if (immediate) {
+      const content = resolve();
+      if (content) tooltip.show(anchor, content, true);
+    } else {
+      tooltip.show(anchor, resolve, false);
+    }
+  }
+
+  function probeDefinitionAtPointer() {
+    pointerRaf = 0;
+    if (!lastPointer || !definitionPopupEnabled()) return;
+    const { x, y, target } = lastPointer;
+    // ポップアップの中へ動いたときは何もしない（ポップアップ自体が閉じる・閉じないを受け持つ）
+    if (target && target.closest && target.closest('.egov-ext-tip')) return;
+    const occ = definitionAtPoint(x, y);
+    if (occ) {
+      setDefinitionCursor(occ);
+      openDefinitionFor(occ, false);
+    } else {
+      setDefinitionCursor(null);
+      if (pointerOcc && ext.definitionTooltip.anchor === anchorForOccurrence(pointerOcc)) {
+        ext.definitionTooltip.hide();
+      } else if (pointerOcc && ext.definitionTooltip.pendingAnchor === anchorForOccurrence(pointerOcc)) {
+        ext.definitionTooltip.hide(true);
       }
+    }
+    pointerOcc = occ;
+  }
+
+  function checkDefinitionSelection() {
+    selectionTimer = null;
+    if (!definitionPopupEnabled()) return;
+    const sel = window.getSelection ? window.getSelection() : null;
+    let occ = null;
+    if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
+      const range = sel.getRangeAt(0);
+      const host = range.commonAncestorContainer;
+      const el = host && (host.nodeType === 1 ? host : host.parentElement);
+      if (el && !(el.closest && el.closest('.egov-ext-tip'))) occ = definitionOfSelection(range);
+    }
+    if (occ) {
+      selectionOcc = occ;
+      openDefinitionFor(occ, true);
+    } else if (selectionOcc) {
+      if (ext.definitionTooltip.anchor === anchorForOccurrence(selectionOcc)) ext.definitionTooltip.hide(true);
+      selectionOcc = null;
+    }
+  }
+
+  /**
+   * Highlight 方式の印に対して、マウス位置と選択からポップアップを開くイベントを登録する（1度だけ）
+   */
+  function bindDefinitionPointerEvents() {
+    if (pointerEventsBound || typeof document === 'undefined') return;
+    pointerEventsBound = true;
+    document.addEventListener('mousemove', (e) => {
+      if (!defLayer._active()) {
+        if (pointerOcc) probeDefinitionAtPointer();
+        return;
+      }
+      lastPointer = { x: e.clientX, y: e.clientY, target: e.target };
+      if (!pointerRaf) {
+        pointerRaf = (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb) => setTimeout(cb, 16))(probeDefinitionAtPointer);
+      }
+    }, { passive: true });
+    document.addEventListener('mouseout', (e) => {
+      // ウィンドウの外へ出た
+      if (e.relatedTarget || !pointerOcc) return;
+      setDefinitionCursor(null);
+      if (ext.definitionTooltip && ext.definitionTooltip.anchor === anchorForOccurrence(pointerOcc)) ext.definitionTooltip.hide();
+      pointerOcc = null;
+    });
+    // キーボードの代わり: 定義語を選択すると、その定義を出す（Shift+矢印でも、マウスでも）
+    document.addEventListener('selectionchange', () => {
+      if (!defLayer._active() && !selectionOcc) return;
+      if (selectionTimer !== null) clearTimeout(selectionTimer);
+      selectionTimer = setTimeout(checkDefinitionSelection, 200);
     });
   }
 
@@ -2252,7 +2755,10 @@ window.egovExt = window.egovExt || {};
       extractParentDefinitions,
       findParentLaws,
       buildParentDefinitionContent,
-      isOrdinanceLawId
+      isOrdinanceLawId,
+      definitionAtPoint,
+      definitionOfSelection,
+      defNodeMarksOf: (node) => defNodeMarks.get(node) || null
     };
   }
 

@@ -277,6 +277,8 @@ window.egovExt = window.egovExt || {};
     const linkIndex = Array.prototype.indexOf.call(articleEl.querySelectorAll('a'), link);
 
     const clone = articleEl.cloneNode(true);
+    // 本文の定義語の印（Highlight）は複製に写らないので、要素を取り除く前に span として写す
+    if (ext.copyDefinitionMarksToClone) ext.copyDefinitionMarksToClone(articleEl, clone);
     const target = sourceEl === articleEl ? clone
       : Array.prototype.find.call(clone.querySelectorAll('[id]'), el => el.id === sourceEl.id) || null;
     if (target) target.classList.add('egov-ext-backref-preview-target');

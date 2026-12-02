@@ -25,10 +25,12 @@ async function openLawPage(args) {
     for (let i = 0; i < 20 && !page.extensionContextId; i++) await sleep(100);
     return { page, port, law, article };
   }
-  await loadExtensionFromArgs(port, args);
+  const { id } = await loadExtensionFromArgs(port, args);
   const page = await connectPage(port);
+  page.expectExtension(id);
   await page.navigate(lawUrl(law, article));
   const waited = await page.waitForExtensionIdle();
+  page.warnIfOtherExtensions();
   console.log(`opened ${law} (${waited}ms)`);
   return { page, port, law, article };
 }

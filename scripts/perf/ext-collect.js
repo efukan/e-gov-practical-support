@@ -62,8 +62,9 @@ const collect = `(() => {
 })()`;
 
 async function main() {
-  await loadExtensionFromArgs(port, args);
+  const { id } = await loadExtensionFromArgs(port, args);
   const page = await connectPage(port);
+  page.expectExtension(id);
   await page.navigate(lawUrl(laws[0]));
   await patchExtensionSettings(page, { fastrender: false });
 
@@ -72,6 +73,7 @@ async function main() {
     page.errors.length = 0;
     await page.navigate(lawUrl(law));
     const waitedMs = await page.waitForExtensionIdle();
+    page.warnIfOtherExtensions();
     await sleep(1500);
     const metrics = await page.evaluate(collect, 'extension');
     results[law] = Object.assign({ waitedMs, errors: page.errors.slice(0, 10) }, metrics);

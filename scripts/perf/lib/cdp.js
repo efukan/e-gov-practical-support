@@ -75,11 +75,17 @@ async function connectPage(port, opts = {}) {
   let t = list.find(x => x.type === 'page' && (!opts.urlMatch || opts.urlMatch.test(x.url)));
   if (!t) t = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' })).json();
   const c = await connectWs(t.webSocketDebuggerUrl);
+  let mainFrameId = null;
   const page = {
     send: c.send,
     on: c.on,
     close: c.close,
     extensionContextId: null,
+    /** 測る拡張の ID（expectExtension で指定。指定が無ければ最後に見つかった拡張の世界を使う） */
+    expectedExtensionId: null,
+    /** いまのページで動いている、測る拡張以外の拡張（同じ Chrome に別の版を読み込んだままのとき） */
+    otherExtensions: new Set(),
+    expectExtension(id) { page.expectedExtensionId = id; },
     /** 拡張（egov-ext）に関係するコンソールのエラー・警告と例外 */
     errors: [],
     /**
@@ -97,6 +103,12 @@ async function connectPage(port, opts = {}) {
         return { error: (d.exception && d.exception.description) || d.text };
       }
       return r.result && r.result.result ? r.result.result.value : undefined;
+    },
+    /** 別の版の拡張も同じページで動いていたら知らせる（測った値が混ざるので、Chrome を起動し直す） */
+    warnIfOtherExtensions() {
+      if (page.otherExtensions.size) {
+        console.warn(`注意: 測る拡張のほかに ${Array.from(page.otherExtensions).join(', ')} も動いています。値が混ざるので、launch-chrome.sh で起動し直してください`);
+      }
     },
     /** about:blank を挟んで開く（同じ URL でも読み込み直させる） */
     async navigate(url) {
@@ -128,9 +140,17 @@ async function connectPage(port, opts = {}) {
   c.on((m) => {
     if (m.method === 'Runtime.executionContextCreated') {
       const ctx = m.params.context;
-      if (ctx.auxData && ctx.auxData.type === 'isolated' && /^chrome-extension:/.test(ctx.origin || '')) page.extensionContextId = ctx.id;
+      if (ctx.auxData && ctx.auxData.type === 'isolated' && /^chrome-extension:/.test(ctx.origin || '') && ctx.auxData.isDefault === false) {
+        const id = ctx.origin.replace(/^chrome-extension:\/\//, '').replace(/\/$/, '');
+        if (!page.expectedExtensionId || page.expectedExtensionId === id) {
+          if (ctx.auxData.frameId === mainFrameId || !mainFrameId) page.extensionContextId = ctx.id;
+        } else {
+          page.otherExtensions.add(id);
+        }
+      }
     } else if (m.method === 'Runtime.executionContextsCleared') {
       page.extensionContextId = null;
+      page.otherExtensions.clear();
     } else if (m.method === 'Runtime.exceptionThrown') {
       const d = m.params.exceptionDetails;
       const txt = (d.exception && d.exception.description) || d.text || '';
@@ -141,6 +161,8 @@ async function connectPage(port, opts = {}) {
     }
   });
   await c.send('Page.enable');
+  const tree = await c.send('Page.getFrameTree');
+  mainFrameId = tree.result && tree.result.frameTree ? tree.result.frameTree.frame.id : null;
   await c.send('Runtime.enable');
   await c.send('Page.bringToFront');
   return page;

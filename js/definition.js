@@ -973,6 +973,8 @@ window.egovExt = window.egovExt || {};
   //
   // 抽出結果は本文の要素を直接指しているので、保存するときは「ID を持ついちばん近い祖先の ID」と
   // そこからの子要素の番号（この拡張が足したボタンなどは数えない）に置き換える。
+  // 容量を抑えるため、位置・条の ID・範囲は表に 1 度だけ置いて番号で指し、出典の見出しは保存せずに
+  // 使うときに本文から作る（地方税法で 1 法令あたり約 1.1MB → 約 0.25MB）。
   // 使い回すのは、法令のページ・算用数字化のオン・オフ・保存の形式が同じで、本文の版（Law RevisionID）・
   // 文の数・条の ID の並びが一致するときだけ（改正などで本文が変わっていれば使わない）。
   // =====================================================================
@@ -980,7 +982,7 @@ window.egovExt = window.egovExt || {};
   const DEF_CACHE_PREFIX = 'egovDefsCache:';
   const DEF_CACHE_INDEX = 'egovDefsCacheIndex';
   /** 保存の形式・抽出の仕組みを変えたら上げる（古い保存は使わない） */
-  const DEF_CACHE_VERSION = 1;
+  const DEF_CACHE_VERSION = 2;
   /** 保存しておく法令の数の上限（古いものから消す） */
   const DEF_CACHE_MAX_ENTRIES = 12;
   /** 保存の合計の上限（マーカー・メモなど他の保存のために、chrome.storage.local の枠を使い切らない） */
@@ -1114,21 +1116,48 @@ window.egovExt = window.egovExt || {};
   function serializeDefinitionResult(list, declList, cellList, container) {
     try {
       const memo = new Map();
-      const loc = (el) => locateForCache(el, container, memo);
+      // 位置・条の ID は表（s）に 1 度だけ置き、番号で指す。表は直前の文字列と共通の頭を省いて書く
+      // （地方税法: 位置と条の ID の文字列だけで保存全体の約 3 割あった）
+      const strings = [];
+      const stringIndex = new Map();
+      const str = (s) => {
+        let i = stringIndex.get(s);
+        if (i === undefined) { i = strings.length; strings.push(s); stringIndex.set(s, i); }
+        return i;
+      };
+      const loc = (el) => {
+        const l = locateForCache(el, container, memo);
+        return l === null ? -1 : str(l);
+      };
+      // 範囲も表（sc）に 1 度だけ置く（同じ範囲の定義が多い。0 番は法令全体）
+      const scopes = [0];
+      const scopeIndex = new Map([['0', 0]]);
+      const scopeRef = (scope) => {
+        const enc = encodeScope(scope);
+        if (enc === null) return -1;
+        if (enc === 0) return 0;
+        const packed = enc[0] === 'a' ? ['a', enc[1].map(str), enc[2]] : enc;
+        const key = JSON.stringify(packed);
+        let i = scopeIndex.get(key);
+        if (i === undefined) { i = scopes.length; scopes.push(packed); scopeIndex.set(key, i); }
+        return i;
+      };
+      // 出典の見出し（「（用語）第一条第一項第一号」）は保存しない。本文から作り直せるので、使うときに作る
+      // （地方税法: 保存全体の約 4 分の 1 だった）
       const defs = [];
       for (let i = 0; i < list.length; i++) {
         const d = list[i];
-        const scope = encodeScope(d.scope);
+        const scope = scopeRef(d.scope);
         const el = loc(d.element);
-        const block = loc(d.block);
-        if (scope === null || !el || !block) return null;
-        defs.push([d.term, d.source || '', el, block, d.leadOnly ? 1 : 0, scope, d.after ? 1 : 0, d.afterOffset || 0, d.pattern || 0]);
+        const block = d.block === d.element ? el : loc(d.block);
+        if (scope < 0 || el < 0 || block < 0) return null;
+        defs.push([d.term, el, block === el ? -1 : block, d.leadOnly ? 1 : 0, scope, d.after ? 1 : 0, d.afterOffset || 0, d.pattern || 0]);
       }
       const decl = [];
       for (let i = 0; i < declList.length; i++) {
         const [block, site] = declList[i];
         const b = loc(block);
-        if (!b || !(site.def.index >= 0)) return null;
+        if (b < 0 || !(site.def.index >= 0)) return null;
         decl.push([b, site.start, site.end, site.def.index]);
       }
       const cells = [];
@@ -1136,13 +1165,70 @@ window.egovExt = window.egovExt || {};
         const [termEl, def, item] = cellList[i];
         const t = loc(termEl);
         const it = loc(item);
-        if (!t || !it || !(def.index >= 0)) return null;
+        if (t < 0 || it < 0 || !(def.index >= 0)) return null;
         cells.push([t, def.index, it]);
       }
-      return { defs, decl, cells };
+      return { s: packStrings(strings), sc: scopes, defs, decl, cells };
     } catch (e) {
       return null;
     }
+  }
+
+  /**
+   * 文字列の並びを、直前の文字列と共通の頭を省いた形にする（[共通の字数, 残り]。共通が短ければそのまま）
+   * @param {string[]} strings
+   * @returns {Array<string|[number, string]>}
+   */
+  function packStrings(strings) {
+    const out = [];
+    let prev = '';
+    for (let i = 0; i < strings.length; i++) {
+      const s = strings[i];
+      const max = Math.min(s.length, prev.length);
+      let n = 0;
+      while (n < max && s.charCodeAt(n) === prev.charCodeAt(n)) n++;
+      out.push(n >= 4 ? [n, s.slice(n)] : s);
+      prev = s;
+    }
+    return out;
+  }
+
+  /**
+   * packStrings の逆。形が違えば null
+   * @param {Array} packed
+   * @returns {string[]|null}
+   */
+  function unpackStrings(packed) {
+    if (!Array.isArray(packed)) return null;
+    const out = [];
+    let prev = '';
+    for (let i = 0; i < packed.length; i++) {
+      const p = packed[i];
+      let s;
+      if (typeof p === 'string') s = p;
+      else if (Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'string' && p[0] <= prev.length) s = prev.slice(0, p[0]) + p[1];
+      else return null;
+      out.push(s);
+      prev = s;
+    }
+    return out;
+  }
+
+  /**
+   * 出典の見出しを、初めて使うときに本文から作る（保存から戻した定義用）
+   * @param {Object} def
+   */
+  function defineLazySource(def) {
+    let value;
+    Object.defineProperty(def, 'source', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        if (value === undefined) value = def.element ? getSourceClauseNumber(def.element) : '';
+        return value;
+      },
+      set(v) { value = v; }
+    });
   }
 
   /**
@@ -1152,21 +1238,39 @@ window.egovExt = window.egovExt || {};
    * @returns {{defsByTerm: Map, list: Object[], termCells: WeakMap, termCellBlocks: WeakSet, declSites: WeakMap}|null}
    */
   function deserializeDefinitionResult(data, container) {
-    if (!data || !Array.isArray(data.defs) || !Array.isArray(data.decl) || !Array.isArray(data.cells)) return null;
+    if (!data || !Array.isArray(data.defs) || !Array.isArray(data.decl) || !Array.isArray(data.cells) || !Array.isArray(data.sc)) return null;
+    const strings = unpackStrings(data.s);
+    if (!strings) return null;
     const memo = new Map();
-    const el = (l) => resolveCacheLocator(l, container, memo);
+    const el = (i) => (typeof i === 'number' && i >= 0 && i < strings.length) ? resolveCacheLocator(strings[i], container, memo) : null;
+    // 範囲は同じものを何度も使うので、表の番号ごとに 1 度だけ組み立てる（定義どうしで同じ範囲を共有する）
+    const scopeCache = new Map();
+    const scopeAt = (i) => {
+      if (scopeCache.has(i)) return scopeCache.get(i);
+      const enc = data.sc[i];
+      let scope = null;
+      if (enc === 0) scope = decodeScope(0);
+      else if (Array.isArray(enc) && enc[0] === 'a' && Array.isArray(enc[1])) {
+        const ids = enc[1].map(k => strings[k]);
+        scope = ids.every(id => typeof id === 'string') ? decodeScope(['a', ids, enc[2]]) : null;
+      } else if (Array.isArray(enc)) scope = decodeScope(enc);
+      const entry = scope ? { scope, key: scopeKeyForCache(scope) } : null;
+      scopeCache.set(i, entry);
+      return entry;
+    };
     const list = [];
     const defsByTerm = new Map();
     for (let i = 0; i < data.defs.length; i++) {
-      const [term, source, elLoc, blockLoc, leadOnly, scopeEnc, afterIsBlock, afterOffset, pattern] = data.defs[i];
-      const element = el(elLoc);
-      const block = el(blockLoc);
-      const scope = decodeScope(scopeEnc);
-      if (!element || !block || !scope || typeof term !== 'string') return null;
+      const [term, elRef, blockRef, leadOnly, scopeRef, afterIsBlock, afterOffset, pattern] = data.defs[i];
+      const element = el(elRef);
+      const block = blockRef === -1 ? element : el(blockRef);
+      const sc = scopeAt(scopeRef);
+      if (!element || !block || !sc || typeof term !== 'string') return null;
       const def = {
-        term, index: i, source, element, block, leadOnly: !!leadOnly, scope, scopeKey: scopeKeyForCache(scope),
+        term, index: i, element, block, leadOnly: !!leadOnly, scope: sc.scope, scopeKey: sc.key,
         after: afterIsBlock ? block : null, afterOffset, pattern
       };
+      defineLazySource(def);
       list.push(def);
       const arr = defsByTerm.get(term);
       if (arr) arr.push(def); else defsByTerm.set(term, [def]);

@@ -4633,6 +4633,39 @@ async function check(name, fn) {
     return `保存→開き直しで使い回し（語 ${second.ext.definitionMap.size}、後ろの抽出は同じ結果）`;
   });
 
+  await check('定義語の抽出結果: 出典の見出しは保存せず、開き直したときに本文から作り直す（範囲・位置も元どおり。古い形式の保存は使わない）', async () => {
+    const store = {};
+    const settingsAll = { global: true, definition: true, horizontal: true };
+    const first = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    first.ext.settings = Object.assign({}, first.ext.DEFAULT_SETTINGS, settingsAll);
+    await first.ext._testContent.handleDynamicContent(true);
+    await new Promise(r => setTimeout(r, 800));
+    const key = Object.keys(store).find(k => k.startsWith('egovDefsCache:'));
+    if (!key) throw new Error('前提: 保存されていません');
+    const describe = (list) => list.map(d => [d.term, d.source, d.scopeKey, d.element && d.element.id, d.block === d.element, d.afterOffset, d.pattern].join('|')).join('\n');
+    const firstList = describe(first.ext.definitionList);
+    const sources = first.ext.definitionList.map(d => d.source).filter(Boolean);
+    if (sources.length === 0) throw new Error('前提: 出典の見出しがありません');
+    const savedJson = JSON.stringify(store[key].data);
+    const leaked = sources.find(s => savedJson.includes(JSON.stringify(s)));
+    if (leaked) throw new Error(`出典の見出しを保存しています: ${leaked}`);
+
+    const second = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    second.ext.settings = Object.assign({}, second.ext.DEFAULT_SETTINGS, settingsAll);
+    second.ext.disableDefinitionHighlighting();
+    if (!(await second.ext.restoreDefinitionsFromCache())) throw new Error('前提: 保存した結果を使いませんでした');
+    const restoredList = describe(second.ext.definitionList);
+    if (restoredList !== firstList) throw new Error(`戻した定義が抽出と違います:\n${restoredList}\n---\n${firstList}`);
+
+    // 古い形式（版 1）の保存は使わない
+    const third = await createTestEnv(SAMPLE_LAW_HTML, { highlightApi: true, localStore: store });
+    third.ext.settings = Object.assign({}, third.ext.DEFAULT_SETTINGS, settingsAll);
+    third.ext.disableDefinitionHighlighting();
+    store[key] = Object.assign({}, store[key], { v: 1 });
+    if (await third.ext.restoreDefinitionsFromCache()) throw new Error('古い形式の保存を使いました');
+    return `定義 ${second.ext.definitionList.length} 件を見出しなしで保存・復元`;
+  });
+
   await check('定義語の抽出結果: 本文の形が変わっていたら（条が増えた等）、保存した結果を使わない', async () => {
     const store = {};
     const settingsAll = { global: true, definition: true, horizontal: true };

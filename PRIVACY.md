@@ -1,6 +1,6 @@
 # Privacy Policy for e-Gov Law Himotoki (e-Gov法令ひもとき)
 
-*Last Updated: October 1, 2026 / 最終更新日: 2026年10月1日*（マーカー・メモを追記 / Markers and notes added）
+*Last Updated: December 2, 2026 / 最終更新日: 2026年12月2日*（定義語の抽出結果の保存と「ひもとき」ボタンを追記 / Extracted defined terms and the "Himotoki" button added）
 
 English version follows the Japanese version. (日本語版の後に英語版が続きます)
 
@@ -41,6 +41,8 @@ English version follows the Japanese version. (日本語版の後に英語版が
     この通信は利用者の端末と公式e-Govサーバーとの間で直接完結し、当開発元がその通信内容を受信・記録・中継することは一切ありません。なお、これらの機能は設定画面またはポップアップからいつでも個別にオフにできます。
 *   **外部への通信（ポップアップの法令名検索）**:
     ポップアップの検索欄に法令名や略称を入力したときだけ、法令を探すために、入力した語を e-Gov 法令検索の公式API（`https://laws.e-gov.go.jp/api/2/laws`）へ送信します。送信するのは入力した検索語のみで、利用者を識別する情報や閲覧履歴は含まれません。通信は利用者の端末と公式e-Govサーバーとの間で直接行われ、当開発元が受信・記録・中継することはありません。検索欄に入力しなければ通信は行いません。
+*   **「法令ひもとき」で開くボタン**:
+    条文ページ右上の「ひもとき」ボタンは、表示している法令・条文を、当開発元の Web アプリ「法令ひもとき」（`https://himotoki.efukan.jp`）で新しいタブに開くリンクです。押したときに限り、法令を特定する識別子（法令ID）と条・項・号の位置を含む URL（例：`https://himotoki.efukan.jp/law/325AC0000000226/382`）を開きます。本拡張機能がこのほかの情報を送ることはありません。開いた後の法令ひもときでの取り扱いは、efukan のプライバシーポリシー（https://efukan.jp/privacy ）の「法令ひもとき（Webアプリ）」のとおりです。
 
 ### 4. お問い合わせ
 本プライバシーポリシーまたは本拡張機能に関するご質問は、ウェブサイト（https://efukan.jp ）または GitHub リポジトリの Issue 等を通じてご連絡ください。
@@ -82,6 +84,8 @@ The Extension operates on the official e-Gov Law Search webpages (`laws.e-gov.go
     This communication is conducted directly between the user's device and the official e-Gov website; the developer never receives, relays, or logs this transmission. Each of these features can be disabled individually at any time via the options or popup menu.
 *   **Network Communication (Law Title Search in the Popup)**:
     Only when the user types a law title or abbreviation into the search box in the popup, the typed keyword is sent to the official e-Gov Law Search API (`https://laws.e-gov.go.jp/api/2/laws`) to find matching statutes. Only the search keyword is sent; no identifying information or browsing history is included. The request goes directly from the user's device to the official e-Gov server; the developer never receives, relays, or logs it. No request is made unless the user types into the search box.
+*   **"Himotoki" Button**:
+    The "ひもとき" (Himotoki) button at the top right of law pages is a link that opens the displayed statute and article in the developer's web app "Hōrei Himotoki" (`https://himotoki.efukan.jp`) in a new tab. Only when the user clicks it, a URL containing the law identifier (Law ID) and the position of the article, paragraph and item (e.g., `https://himotoki.efukan.jp/law/325AC0000000226/382`) is opened. The Extension sends nothing else. How Hōrei Himotoki handles information after it is opened is described in the "Hōrei Himotoki (web app)" section of efukan's privacy policy (https://efukan.jp/privacy ).
 
 ### 4. Contact
 For any questions regarding this privacy policy or the Extension, please reach out via our website (https://efukan.jp ) or GitHub Issues.

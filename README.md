@@ -95,7 +95,7 @@ e-Gov法令検索（laws.e-gov.go.jp）で条文を読むときの、行った�
 
 👉 **[Chrome ウェブストア - e-Gov法令ひもとき](https://chromewebstore.google.com/detail/mpanmbfnofadfdjikanogjppeabhkkld?utm_source=item-share-cb)**
 
-本GitHubリポジトリで公開されているコードは、この拡張機能のソースコード（オープンソース版/開発版）です。ソースコードから直接ローカルにインストールしてテストや開発を行いたい場合は、以下の手順に従ってください。
+本GitHubリポジトリで公開されているコードは、この拡張機能のソースコード（オープンソース版/開発版）です。ただし、「政令・省令の委任先」の照合（`js/vendor/delegation_core.js`）は含めていません。このリポジトリから読み込むと、その機能だけが働きません（下の「委任先の照合コード」）。ソースコードから直接ローカルにインストールしてテストや開発を行いたい場合は、以下の手順に従ってください。
 
 ### 🛠️ ローカルでの手動インストール手順
 
@@ -230,3 +230,5 @@ npm run generate-edge-assets   # Microsoft Edge アドオンストア用ロゴ (
 ## 📄 ライセンス (License)
 
 本拡張機能は **[MITライセンス](LICENSE)** の下でオープンソースとして公開されています。商用利用、改変、再配布が自由に許可されています。詳細は [LICENSE](LICENSE) ファイルをご参照ください。
+
+ただし、配布する拡張機能に入っている `js/vendor/delegation_core.js`（「政令で定める」の委任先の照合。Web アプリ「法令ひもとき」と共通のコード）は **MIT ライセンスの対象外**です（All rights reserved）。このリポジトリには含めていません。

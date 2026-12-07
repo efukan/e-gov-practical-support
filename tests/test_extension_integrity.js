@@ -151,8 +151,8 @@ async function main() {
   const defaultOffKeys = ['definitionMarker'];
   const expectedDefault = k => !defaultOffKeys.includes(k);
 
-  runTest('DEFAULT_SETTINGS に全18設定キー（17機能トグル＋定義語カラー）が定義され、定義語の背景色のほかは初期状態で ON (true) であること', () => {
-    const expectedKeys = ['global', 'scrollspy', 'popup', 'definition', 'parentDefinition', 'definitionMarker', 'newtab', 'dim', 'jump', 'horizontal', 'conjunction', 'fastrender', 'citation', 'favorite', 'quickToggle', 'backref', 'marker', 'definitionColor'];
+  runTest('DEFAULT_SETTINGS に全19設定キー（18機能トグル＋定義語カラー）が定義され、定義語の背景色のほかは初期状態で ON (true) であること', () => {
+    const expectedKeys = ['global', 'scrollspy', 'popup', 'definition', 'parentDefinition', 'definitionMarker', 'newtab', 'dim', 'jump', 'horizontal', 'conjunction', 'fastrender', 'citation', 'favorite', 'quickToggle', 'backref', 'marker', 'delegation', 'definitionColor'];
     assert.strictEqual(settingKeys.length, expectedKeys.length);
     expectedKeys.forEach(k => assert(settingKeys.includes(k), `キー '${k}' が DEFAULT_SETTINGS に存在する`));
     

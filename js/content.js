@@ -142,6 +142,7 @@ window.egovExt = window.egovExt || {};
 
       if (ext.disableDefinitionHighlighting) ext.disableDefinitionHighlighting();
       if (ext.disableConjunctionHighlight) ext.disableConjunctionHighlight();
+      if (ext.disableDelegationMarks) ext.disableDelegationMarks();
       if (ext.disableDimParentheses) ext.disableDimParentheses();
       if (ext.removeHorizontalConversion) ext.removeHorizontalConversion();
       // 3機能の書き換えをまとめて1回だけ巻き戻す
@@ -540,6 +541,14 @@ window.egovExt = window.egovExt || {};
                 console.error("egov-ext: Error enabling sync definition highlighting:", e);
               }
             }
+            // 「政令で定める」の印 (同期的)
+            if (ext.settings.global && ext.settings.delegation && ext.enableDelegationMarks) {
+              try {
+                ext.enableDelegationMarks(node);
+              } catch (e) {
+                console.error("egov-ext: Error enabling sync delegation marks:", e);
+              }
+            }
           } else {
             hasDeferredSyncNode = true;
           }
@@ -672,6 +681,7 @@ window.egovExt = window.egovExt || {};
     if (ext.citationTooltip) ext.citationTooltip.hide(true);
     if (ext.disableDefinitionHighlighting) ext.disableDefinitionHighlighting();
     if (ext.disableConjunctionHighlight) ext.disableConjunctionHighlight();
+    if (ext.disableDelegationMarks) ext.disableDelegationMarks();
     if (ext.disableDimParentheses) ext.disableDimParentheses();
     if (ext.removeHorizontalConversion) ext.removeHorizontalConversion();
     if (ext.disableCitations) ext.disableCitations();
@@ -860,6 +870,12 @@ window.egovExt = window.egovExt || {};
       }
 
       try {
+        if (ext.disableDelegationMarks) ext.disableDelegationMarks();
+      } catch (e) {
+        console.error("egov-ext: Error disabling delegation marks:", e);
+      }
+
+      try {
         if (ext.disableDimParentheses) ext.disableDimParentheses();
       } catch (e) {
         console.error("egov-ext: Error disabling dim parentheses:", e);
@@ -934,6 +950,15 @@ window.egovExt = window.egovExt || {};
           ext.enableConjunctionHighlight();
         } catch (e) {
           console.error("egov-ext: Error enabling conjunction highlight:", e);
+        }
+      }
+
+      // 「政令で定める」の印（押すと委任先を出す。印を付けるだけなら通信しない）
+      if (ext.settings.delegation && isLawPage && ext.enableDelegationMarks) {
+        try {
+          ext.enableDelegationMarks();
+        } catch (e) {
+          console.error("egov-ext: Error enabling delegation marks:", e);
         }
       }
       }
@@ -1085,6 +1110,19 @@ window.egovExt = window.egovExt || {};
       }
     }
 
+    // 「政令で定める」の印の切り替え（オンにしたとき、本文の加工をやり直す場合は上で付けている）
+    if (uiChanged('delegation')) {
+      if (!(ext.settings.delegation && isLawPage)) {
+        if (ext.disableDelegationMarks) ext.disableDelegationMarks();
+      } else if (skipTextTransforms && ext.enableDelegationMarks) {
+        try {
+          ext.enableDelegationMarks();
+        } catch (e) {
+          console.error("egov-ext: Error enabling delegation marks:", e);
+        }
+      }
+    }
+
     // 同じ法令の中の参照元（条・項・号の番号の横の「↩3」）。本文が描き直されたら付け直す
     if (uiChanged('backref') || forceReset) {
       if (ext.settings.backref && isLawPage && ext.enableBackrefs) {
@@ -1165,6 +1203,7 @@ window.egovExt = window.egovExt || {};
       citation: !!ext.settings.citation,
       backref: !!ext.settings.backref,
       marker: !!ext.settings.marker,
+      delegation: !!ext.settings.delegation,
       favorite: !!ext.settings.favorite,
       quickToggle: !!ext.settings.quickToggle,
       jump: !!ext.settings.jump

@@ -907,6 +907,8 @@ window.egovExt = window.egovExt || {};
       } catch (err) {}
     }
     if (best) {
+      // マーカーの札を開いたクリックでは、同じ所の「政令で定める」の委任先（js/delegation.js）を開かない
+      e._egovClaimed = true;
       openCard(best.ann, best.range.getBoundingClientRect(), { focusMemo: true });
     }
   }

@@ -49,6 +49,8 @@ window.egovExt = window.egovExt || {};
     backref: true,
     // 条文へのマーカー・メモ（語句に色を付ける・項や号にメモを残す）。オフにしても保存したものは消えない
     marker: true,
+    // 「政令で定める」「◯◯省令で定める」に印を付け、押すと施行令・施行規則の委任を受けている条を出す
+    delegation: true,
     definitionColor: '#00695c'
   });
 

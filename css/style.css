@@ -156,6 +156,13 @@
 .laws .egov-ext-tip--definition,
 .egov-ext-tip--definition { --tip-accent: #00695c; }
 
+/* バリアント: 「政令で定める」の委任先（js/delegation.js）。法令ひもときの朱 */
+.laws .egov-ext-tip--deleg,
+.egov-ext-tip--deleg {
+  --tip-max-w: 480px !important;
+  --tip-accent: #9a3825;
+}
+
 /* バリアント: 引用元条文プレビュー（フライアウト） */
 .laws .egov-ext-tip--preview,
 .egov-ext-tip--preview {
@@ -1049,6 +1056,21 @@ body.egov-ext-dim-active .egov-conjunction-or-minor .egov-ext-dimmed-text {
   text-underline-offset: 3px;
 }
 
+/*
+  「政令で定める」「◯◯省令で定める」（js/delegation.js）。押すと委任先の条が出る。
+  文字の色は変えず（接続詞・定義語の色をそのまま見せる）、法令ひもときの朱で薄い地と破線の下線を付ける。
+  ::highlight では :hover が使えないので、マウスを乗せた文言は egov-deleg-hover で地を濃くし、カーソルは JS で指の形にする
+*/
+::highlight(egov-deleg) {
+  background-color: rgba(176, 64, 44, 0.07);
+  text-decoration: underline dashed rgba(176, 64, 44, 0.8);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+}
+::highlight(egov-deleg-hover) {
+  background-color: rgba(176, 64, 44, 0.18);
+}
+
 /* ----- 7. レンダリングの高速化 (Fast Rendering for Massive DOMs) ----- */
 body.egov-fastrender-enabled ._div_Article,
 body.egov-fastrender-enabled .Article,
@@ -1742,10 +1764,98 @@ div.egov-ext-preview-title {
     text-decoration: none;
   }
 
+  ::highlight(egov-deleg),
+  ::highlight(egov-deleg-hover) {
+    background-color: transparent;
+    text-decoration: none;
+  }
+
   .egov-definition-decl {
     color: inherit !important;
     font-weight: inherit !important;
   }
 }
 
-
+/* ----- 「政令で定める」の委任先のポップアップ（js/delegation.js） ----- */
+.egov-ext-deleg {
+  display: flex !important;
+  flex-direction: column !important;
+  gap: 6px !important;
+  font-size: 12.5px !important;
+  line-height: 1.6 !important;
+}
+.egov-ext-deleg-head {
+  display: flex !important;
+  align-items: center !important;
+  gap: 6px !important;
+  color: var(--tip-accent) !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+}
+.egov-ext-deleg-badge {
+  flex: none !important;
+  padding: 0 6px !important;
+  border: 1px solid currentColor !important;
+  border-radius: 999px !important;
+  font-size: 10.5px !important;
+  font-weight: 600 !important;
+  line-height: 1.5 !important;
+}
+.egov-ext-deleg-note,
+.egov-ext-deleg-loading,
+.egov-ext-deleg-msg {
+  color: var(--tip-muted) !important;
+  font-size: 11.5px !important;
+}
+.egov-ext-deleg-msg p {
+  margin: 0 0 4px !important;
+}
+.egov-ext-deleg-preview {
+  border-top: 1px solid var(--tip-border) !important;
+  padding-top: 6px !important;
+}
+/* 委任先の条の見出しは被引用のプレビューと同じ組み方（色だけ朱に合わせる） */
+.egov-ext-deleg .egov-ext-preview-lawname {
+  color: var(--tip-accent) !important;
+}
+.egov-ext-deleg-cands {
+  border-top: 1px solid var(--tip-border) !important;
+  padding-top: 6px !important;
+}
+.egov-ext-deleg-cands-label {
+  color: var(--tip-muted) !important;
+  font-size: 11px !important;
+  margin-bottom: 3px !important;
+}
+.egov-ext-deleg-cands-list {
+  display: flex !important;
+  flex-wrap: wrap !important;
+  gap: 4px !important;
+}
+.egov-ext-deleg-cand,
+.egov-ext-deleg-retry {
+  padding: 1px 8px !important;
+  border: 1px solid var(--tip-border) !important;
+  border-radius: 6px !important;
+  background: #fff !important;
+  color: var(--tip-fg) !important;
+  font: inherit !important;
+  font-size: 11.5px !important;
+  cursor: pointer !important;
+}
+.egov-ext-deleg-cand:hover,
+.egov-ext-deleg-retry:hover {
+  border-color: var(--tip-accent) !important;
+}
+.egov-ext-deleg-cand.is-current {
+  border-color: var(--tip-accent) !important;
+  color: var(--tip-accent) !important;
+  font-weight: 600 !important;
+}
+.egov-ext-deleg-retry {
+  margin-left: 6px !important;
+}
+.egov-ext-deleg-link {
+  color: #1042a4 !important;
+  text-decoration: underline !important;
+}

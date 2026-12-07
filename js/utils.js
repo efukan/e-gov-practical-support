@@ -140,6 +140,7 @@ window.egovExt = window.egovExt || {};
     horizontal_para: null,
     dim: null,
     conjunction: null,
+    delegation: null,
     definitionExtract: null,
     definitionHighlight: null
   };

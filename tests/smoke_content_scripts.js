@@ -100,7 +100,7 @@ function check(name, fn) {
 }
 
 console.log('\n--- ユーティリティ ---');
-check('DEFAULT_SETTINGS に18キー（17機能＋定義語カラー）', () => Object.keys(ext.DEFAULT_SETTINGS).length === 18);
+check('DEFAULT_SETTINGS に19キー（18機能＋定義語カラー）', () => Object.keys(ext.DEFAULT_SETTINGS).length === 19);
 check('定義語の背景色（マーカー）: オフで背景を透明にし、オンで着色カラーの薄い色に戻す', () => {
   const st = document.documentElement.style;
   ext.applyDefinitionColor('#1a5fb4', false);

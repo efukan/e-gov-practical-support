@@ -8,20 +8,24 @@ style-profile.md
 node_modules/
 assets/
 # scripts/ は実験用の使い捨てスクリプト置き場（ローカルパスを含むため非公開）。
-# ただし package.json の npm scripts から呼ぶ4本だけは公開する。
+# ただし package.json の npm scripts から呼ぶ5本だけは公開する。
 scripts/*
 !scripts/generate_icons.js
 !scripts/generate_promo.js
 !scripts/generate_edge_assets.js
 !scripts/package_firefox.js
+!scripts/sync_delegation_core.js
 # 計測用スクリプト（ローカルのパスを含まないもの）
 !scripts/perf/
 *.zip
+# 「政令で定める」の委任先の照合（法令ひもときのコードを束ねたもの）。法令ひもときは非公開で、このリポジトリの MIT の対象外なので入れない。
+# npm run sync:delegation で作る（無ければ npm test の前に空の版が置かれる）
+js/vendor/delegation_core.js
 .firefox_package_tmp/
 .DS_Store
 __pycache__/
 
-# tests/ 配下は npm test で実行する5本のみを追跡する。
+# tests/ 配下は npm test で実行する6本のみを追跡する。
 # 一時的な検証用のダンプデータやスクラッチを置いても追跡されない。
 tests/*
 !tests/smoke_content_scripts.js
@@ -29,4 +33,5 @@ tests/*
 !tests/test_law_patterns.js
 !tests/test_interactions.js
 !tests/test_extension_integrity.js
+!tests/test_delegation.js
 

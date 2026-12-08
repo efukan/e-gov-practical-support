@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><title>宣伝動画の組み版（e-Gov法令ひもとき）</title>
+<style>
+/* 宣伝動画を 1 コマずつ描く舞台（compose.mjs が draw(i) を呼んで撮る）。時刻から全部の見た目を決める——CSS の transition は使わない
+   （撮る間隔と関係なく進むので、コマごとに同じ絵が出ない）。
+   組み方は法令ひもときの宣伝動画（hourei-pwa-docs/store/preview/compose.html）を受け継ぐ：場面ごとの地の色を右から拭う・大きな一字・
+   見出しは下から順に浮く・止まるところは止まるカメラ・押す語の白い枠。違うのは、端末の代わりにブラウザの窓を置き、指の代わりにマウスのカーソルを描くこと */
+@font-face { font-family: 'BIZ UDPGothic'; font-weight: 700; src: url('out/fonts/BIZUDPGothic-Bold.woff2') format('woff2'); }
+@font-face { font-family: 'Shippori Mincho'; font-weight: 700; src: url('out/fonts/ShipporiMincho-Bold.woff2') format('woff2'); }
+html, body { margin: 0; overflow: hidden; background: #000; }
+#stage { position: relative; overflow: hidden; }
+#bg, #bgNew, #dots, #glyphs, #cap, #end { position: absolute; }
+#bg, #bgNew, #dots, #glyphs { inset: 0; }
+/* 地紋（白の点。ストアのプロモーション タイルと同じ） */
+#dots { background-image: radial-gradient(rgba(255, 255, 255, .11) 1.2px, transparent 1.6px); background-size: 20px 20px; }
+.glyph { position: absolute; font: 700 1px 'Shippori Mincho', serif; line-height: 1; color: rgba(255, 255, 255, .085); white-space: nowrap; }
+#cap { inset: 0; color: #fff; }
+.cap { position: absolute; left: 0; top: 0; }
+.line { will-change: transform, opacity; }
+.kick { display: flex; align-items: center; gap: .55em; font: 700 1px 'BIZ UDPGothic', sans-serif; letter-spacing: .16em; }
+.kick b { font-family: 'Shippori Mincho', serif; font-size: 1.45em; line-height: 1; letter-spacing: .02em; color: #f0c05a; }
+.kick i { display: block; width: 2.2em; height: 2px; background: #f0c05a; border-radius: 1px; }
+.brand { display: flex; align-items: center; gap: .5em; font: 700 1px 'BIZ UDPGothic', sans-serif; letter-spacing: .04em; }
+.brand img { display: block; width: 1.75em; height: 1.75em; border-radius: 50%; }
+.brand .m { font-family: 'Shippori Mincho', serif; letter-spacing: .1em; }
+.h1 { font: 700 1px/1.3 'BIZ UDPGothic', sans-serif; letter-spacing: .02em; font-feature-settings: 'palt'; white-space: nowrap; }
+.sub { font: 700 1px/1.65 'BIZ UDPGothic', sans-serif; color: rgba(255, 255, 255, .86); letter-spacing: .03em; font-feature-settings: 'palt'; }
+.h1, .kick, .brand, .sub { text-shadow: 0 1px 2px rgba(10, 20, 40, .18); }
+/* ブラウザの窓を見せる範囲。寄っても見出しの字にかぶらないよう、左を見出しの欄の手前で切る（左の縁はぼかす） */
+#view { position: absolute; top: 0; bottom: 0; right: 0; overflow: hidden; }
+#dev { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+/* 窓（題名の帯と画面）。座標は e-Gov の画面の CSS px。原点は画面の左上で、題名の帯はその上 */
+.win { position: absolute; border-radius: 12px; box-shadow: 0 36px 90px rgba(5, 12, 30, .42), 0 0 0 1px rgba(255, 255, 255, .25); overflow: hidden; background: #fff; }
+.tb { position: absolute; left: 0; right: 0; top: 0; background: linear-gradient(#f3f3f5, #e8e8ec); border-bottom: 1px solid #d4d4da; display: flex; align-items: center; }
+.tb .dots { display: flex; gap: 8px; margin-left: 16px; }
+.tb .dots span { width: 12px; height: 12px; border-radius: 50%; }
+.tb .url { margin-left: 22px; height: 28px; flex: 0 1 560px; border-radius: 14px; background: #fff; border: 1px solid #d8d8de; display: flex; align-items: center; gap: 8px; padding: 0 14px; font: 500 13.5px -apple-system, 'Hiragino Sans', sans-serif; color: #3c3c43; white-space: nowrap; overflow: hidden; }
+.tb .url .lock { width: 10px; height: 12px; border: 1.6px solid #6e6e78; border-radius: 2px; position: relative; box-sizing: border-box; }
+.tb .url .lock::before { content: ''; position: absolute; left: 1px; top: -6px; width: 5px; height: 6px; border: 1.6px solid #6e6e78; border-bottom: 0; border-radius: 4px 4px 0 0; box-sizing: border-box; }
+.tb .url .host { color: #1d1d1f; }
+.tb .ext { margin-left: auto; margin-right: 16px; display: flex; align-items: center; gap: 12px; }
+.tb .ext img { width: 22px; height: 22px; border-radius: 50%; }
+.tb .ext .pz { width: 18px; height: 18px; border-radius: 4px; border: 1.6px solid #8a8a94; box-sizing: border-box; }
+.screen { position: absolute; left: 0; overflow: hidden; background: #fff; }
+.screen img.st { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+/* 印と枠とカーソルは画面の画像より上（z-index）。画像は切り替わりで重なりの順を持つ（法令ひもときで 2 場面目から印が隠れた） */
+.mark { position: absolute; z-index: 6; pointer-events: none; border: 3px solid rgba(255, 255, 255, .96); box-sizing: border-box; }
+.ring { position: absolute; z-index: 7; border-radius: 50%; border: 2.5px solid rgba(255, 255, 255, .95); box-shadow: 0 0 0 1.5px rgba(16, 66, 164, .55); box-sizing: border-box; pointer-events: none; }
+.cursor { position: absolute; z-index: 8; width: 26px; height: 34px; left: 0; top: 0; transform-origin: 0 0; filter: drop-shadow(0 2px 3px rgba(0, 0, 0, .35)); }
+/* 締めの画面（ブランドの紺に印・名前・一言） */
+#end { inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #fff; visibility: hidden; }
+#end .ic { border-radius: 50%; box-shadow: 0 18px 40px rgba(0, 0, 0, .28); }
+#end .nm { font: 700 1px 'BIZ UDPGothic', sans-serif; letter-spacing: .04em; white-space: nowrap; }
+#end .nm .m { font-family: 'Shippori Mincho', serif; letter-spacing: .14em; }
+#end .rule { height: 3px; background: #c9a24a; border-radius: 2px; }
+#end .tg { font: 700 1px 'BIZ UDPGothic', sans-serif; color: #f0c05a; letter-spacing: .08em; font-feature-settings: 'palt'; white-space: nowrap; }
+#end .nt { font: 700 1px 'BIZ UDPGothic', sans-serif; color: rgba(255, 255, 255, .72); letter-spacing: .04em; font-feature-settings: 'palt'; white-space: nowrap; }
+</style></head>
+<body>
+<div id="stage"><div id="bg"></div><div id="bgNew"></div><div id="dots"></div><div id="glyphs"></div><div id="cap"></div>
+  <div id="view"><div id="dev">
+    <div class="win" id="win">
+      <div class="tb" id="tb"><div class="dots"><span style="background:#ff5f57"></span><span style="background:#febc2e"></span><span style="background:#28c840"></span></div>
+        <div class="url"><span class="lock"></span><span><span class="host">laws.e-gov.go.jp</span><span id="path"></span></span></div>
+        <div class="ext"><img src="../../icons/icon48.png" alt=""><span class="pz"></span></div></div>
+      <div class="screen" id="screen"><img class="st" id="imgX"><img class="st" id="imgB"><img class="st" id="imgT">
+        <div class="mark" id="mark"></div><div class="ring" id="ring"></div>
+        <svg class="cursor" id="cursor" viewBox="0 0 26 34"><path d="M2 1.5 L2 26.5 L8.2 20.6 L12.4 30.4 L16.6 28.6 L12.5 19 L21 19 Z" fill="#111" stroke="#fff" stroke-width="2" stroke-linejoin="round"/></svg>
+      </div>
+    </div>
+  </div></div>
+  <div id="end"></div>
+</div>
+<script>
+// TL（組み方。compose.mjs が tl.js として書く）。秒はすべて出力の時刻。座標は e-Gov の画面の CSS px（VW×VH）
+const TL = window.TL;
+const $ = (id) => document.getElementById(id);
+Object.assign($('stage').style, { width: TL.W + 'px', height: TL.H + 'px' });
+
+const clamp = (x) => Math.max(0, Math.min(1, x));
+const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x));
+const inOutCubic = (x) => (x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+const inCubic = (x) => x * x * x;
+const mix = (a, b, k) => a + (b - a) * k;
+
+// 窓：画面（VW×VH）の上に題名の帯（TB）。基の倍率 D.scale で、画面の左上を舞台の (D.x, D.y) に置く
+const D = TL.dev;
+const TB = D.tb;
+Object.assign($('view').style, { left: D.viewLeft + 'px', WebkitMaskImage: `linear-gradient(to right, transparent 0, #000 ${D.viewFade}px)`, maskImage: `linear-gradient(to right, transparent 0, #000 ${D.viewFade}px)` });
+$('dev').style.left = -D.viewLeft + 'px';   // 窓の座標は舞台の座標のまま
+Object.assign($('win').style, { left: 0, top: -TB + 'px', width: TL.VW + 'px', height: TL.VH + TB + 'px' });
+$('tb').style.height = TB + 'px';
+Object.assign($('screen').style, { top: TB + 'px', width: TL.VW + 'px', height: TL.VH + 'px' });
+
+// 締めの画面
+const E = TL.end;
+const endEls = [];
+if (E) {
+  const end = $('end');
+  const ic = document.createElement('img'); ic.className = 'ic'; ic.src = '../../icons/icon.svg';
+  Object.assign(ic.style, { width: E.icon + 'px', height: E.icon + 'px' });
+  const nm = document.createElement('div'); nm.className = 'nm'; nm.innerHTML = 'e-Gov <span class="m">法令ひもとき</span>'; nm.style.fontSize = E.name + 'px'; nm.style.marginTop = E.gap + 'px';
+  const rule = document.createElement('div'); rule.className = 'rule'; Object.assign(rule.style, { width: E.rule + 'px', marginTop: E.gap * .8 + 'px' });
+  const tg = document.createElement('div'); tg.className = 'tg'; tg.textContent = E.tagline; tg.style.fontSize = E.tag + 'px'; tg.style.marginTop = E.gap * .8 + 'px';
+  const nt = document.createElement('div'); nt.className = 'nt'; nt.textContent = E.note; nt.style.fontSize = E.noteSize + 'px'; nt.style.marginTop = E.gap * 1.4 + 'px';
+  [ic, nm, rule, tg, nt].forEach((e) => { end.appendChild(e); endEls.push(e); });
+}
+
+// 場面ごとの見出し・一字
+const C = TL.cap;
+const caps = TL.scenes.map((sc) => {
+  const el = document.createElement('div');
+  el.className = 'cap';
+  const lines = [];
+  const add = (html, cls, size, gap) => {
+    const d = document.createElement('div');
+    d.className = 'line ' + cls;
+    d.innerHTML = html;
+    d.style.fontSize = size + 'px';
+    d.style.marginTop = gap + 'px';
+    el.appendChild(d);
+    lines.push(d);
+  };
+  if (sc.brand) add(`<img src="../../icons/icon.svg" alt=""><span>e-Gov <span class="m">法令ひもとき</span></span>`, 'brand', C.brand, 0);
+  else add(`<b>${sc.num}</b><i></i><span>${sc.kick}</span>`, 'kick', C.kick, 0);
+  sc.title.forEach((t, i) => add(t, 'h1', C.h1, i === 0 ? C.gapTitle : 0));
+  if (sc.sub) sc.sub.forEach((t, i) => add(t, 'sub', C.sub, i === 0 ? C.gapSub : 0));
+  $('cap').appendChild(el);
+  el.style.visibility = 'hidden';
+  const g = document.createElement('div');
+  g.style.cssText = 'position:absolute;inset:0';
+  const gi = document.createElement('div');
+  gi.className = 'glyph';
+  gi.textContent = sc.glyph;
+  gi.style.fontSize = C.glyph + 'px';
+  g.appendChild(gi);
+  $('glyphs').appendChild(g);
+  g.inner = gi;
+  return { el, lines, g };
+});
+function placeCap(c) {
+  const r = c.el.getBoundingClientRect();
+  c.el.style.left = C.x + 'px';
+  c.el.style.top = C.y - r.height / 2 + 'px';
+  c.g.inner.style.left = C.glyphX + 'px';
+  c.g.inner.style.top = C.glyphY + 'px';
+}
+
+const bg = $('bg'), imgX = $('imgX'), imgB = $('imgB'), imgT = $('imgT'), mark = $('mark'), ring = $('ring'), cur = $('cursor');
+window.ready = async () => {
+  await document.fonts.ready;
+  await Promise.all([...document.images].filter((i) => i.src).map((i) => i.decode().catch(() => {})));
+  caps.forEach(placeCap);
+  return 1;
+};
+const setImg = async (img, src) => {
+  if (!src) { img.style.visibility = 'hidden'; return; }
+  img.style.visibility = 'visible';
+  if (img.dataset.src === src) return;
+  img.dataset.src = src;
+  img.src = src;
+  await img.decode().catch(() => {});
+};
+
+/** 場面の中の状態：u 秒の時点の [下の画像, 上の画像, 上の不透明度] */
+function stateAt(sc, u) {
+  let k = 0;
+  for (let i = 0; i < sc.states.length; i++) if (u >= sc.states[i].t) k = i;
+  const s = sc.states[k];
+  const f = s.fade ?? 0.22;
+  if (k > 0 && u < s.t + f) return [sc.shots[sc.states[k - 1].shot], sc.shots[s.shot], inOutCubic(clamp((u - s.t) / f))];
+  return [null, sc.shots[s.shot], 1];
+}
+/** カーソルの位置（moves は {t, m, to}。t 秒に着き、m 秒かけて少し弧を描いて動く） */
+function cursorAt(sc, u) {
+  let p = sc.cursor0;
+  for (const mv of sc.moves) {
+    if (u >= mv.t) { p = mv.to; continue; }
+    if (u > mv.t - mv.m) {
+      const k = inOutCubic((u - (mv.t - mv.m)) / mv.m);
+      const dx = mv.to[0] - p[0], dy = mv.to[1] - p[1];
+      const len = Math.hypot(dx, dy);
+      const arc = Math.sin(k * Math.PI) * Math.min(60, len * 0.12);   // 手で動かしたときのように、まっすぐでなく少し弧を描く
+      return [mix(p[0], mv.to[0], k) + (-dy / (len || 1)) * arc, mix(p[1], mv.to[1], k) + (dx / (len || 1)) * arc];
+    }
+    return p;
+  }
+  return p;
+}
+
+window.draw = async (i) => {
+  const T = i / TL.fps;
+  const S = TL.scenes;
+  let k = S.findIndex((s) => T < s.start + s.dur);
+  if (k < 0) k = S.length - 1;
+  const sc = S[k], u = T - sc.start, prev = S[k - 1];
+  const X = TL.xfade;
+  const endT = T - (S[S.length - 1].start + S[S.length - 1].dur);
+
+  // 地の色：混ぜずに、次の場面の色が窓の側（右）から左へ拭うように入る
+  const wipe = (from, to, kk) => {
+    bg.style.background = from;
+    $('bgNew').style.background = to;
+    $('bgNew').style.clipPath = `inset(0 0 0 ${(1 - kk) * 100}%)`;
+  };
+  if (E && endT >= 0) wipe(S[S.length - 1].color, E.color, inOutCubic(clamp(endT / E.wipe)));
+  else if (prev && u < X) wipe(prev.color, sc.color, inOutCubic(clamp(u / X)));
+  else wipe(sc.color, sc.color, 1);
+
+  // 大きな一字。切り替わりでは地の色と同じ境目で拭い分ける（重ねて溶かすと崩れた字に見える）
+  caps.forEach((c, j) => {
+    const s = S[j];
+    const uu = T - s.start;
+    const inWipe = j > 0 && uu >= 0 && uu < X ? inOutCubic(clamp(uu / X)) : null;
+    const nxt = S[j + 1];
+    const outWipe = nxt && T >= nxt.start && T < nxt.start + X ? inOutCubic(clamp((T - nxt.start) / X)) : null;
+    const endWipe = E && j === S.length - 1 && endT >= 0 ? inOutCubic(clamp(endT / E.wipe)) : null;
+    const on = (uu >= 0 && T < s.start + s.dur) || outWipe !== null || endWipe !== null;
+    c.g.style.opacity = on ? 1 : 0;
+    const right = outWipe ?? endWipe;
+    c.g.style.clipPath = inWipe !== null ? `inset(0 0 0 ${(1 - inWipe) * 100}%)` : right !== null ? `inset(0 ${right * 100}% 0 0)` : 'none';
+    c.g.inner.style.transform = `translateX(${-uu * C.glyphDrift}px)`;
+  });
+  // 見出し：入りは下から順に、出は少し上へ消える
+  caps.forEach((c, j) => {
+    const s = S[j];
+    const uu = T - s.start;
+    const visible = j === k || (j === k - 1 && u < X);
+    c.el.style.visibility = visible ? 'visible' : 'hidden';
+    if (!visible) return;
+    const outU = T - (s.start + s.dur - C.outDur);
+    c.lines.forEach((l, n) => {
+      const a = clamp((uu - C.inDelay - n * C.stagger) / C.inDur);
+      const e = j === 0 && C.firstStatic ? 1 : outExpo(a);
+      const o = j < S.length - 1 || E ? clamp(outU / C.outDur) : 0;
+      const oe = inCubic(o);
+      l.style.opacity = e * (1 - oe);
+      l.style.transform = `translateY(${(1 - e) * C.rise - oe * C.rise * .5}px)`;
+    });
+  });
+
+  // 画面：場面の中の状態は溶かしてつなぐ。場面の切り替わりは、前の画面を白へ沈めてから次の画面を出す（二重に透かさない）
+  const [lo, hi, a] = stateAt(sc, u);
+  const jobs = [setImg(imgB, lo), setImg(imgT, hi)];
+  imgB.style.opacity = 1;
+  let screenIn = 1;
+  if (prev && u < X) {
+    jobs.push(setImg(imgX, prev.shots[prev.states[prev.states.length - 1].shot]));
+    const kk = clamp(u / X);
+    imgX.style.opacity = 1 - inOutCubic(clamp(kk / .5));
+    screenIn = inOutCubic(clamp((kk - .5) / .5));
+    imgX.style.zIndex = 3;
+  } else { await setImg(imgX, null); }
+  imgB.style.zIndex = 1; imgT.style.zIndex = 2;
+  imgT.style.opacity = a * screenIn;
+  imgB.style.opacity = lo ? screenIn : 0;
+  // アドレス欄：切り替わりの真ん中で次の法令に替える
+  $('path').textContent = (prev && u < X / 2 ? prev : sc).path;
+  await Promise.all(jobs);
+
+  // カメラ（窓の寄り引き）：「画面の点 (fx, fy) を舞台の (px, py) に、倍率 z で置く」の並び。各キーは t 秒に着き、m 秒かけて動いて止まる
+  const base = { z: 1, fx: TL.VW / 2, fy: TL.VH / 2, px: D.x + TL.VW / 2 * D.scale, py: D.y + TL.VH / 2 * D.scale };
+  const lerpCam = (p, q, kk) => ({ z: Math.exp(mix(Math.log(p.z), Math.log(q.z), kk)), fx: mix(p.fx, q.fx, kk), fy: mix(p.fy, q.fy, kk), px: mix(p.px, q.px, kk), py: mix(p.py, q.py, kk) });
+  const camAt = (s, t) => {
+    let c = base;
+    for (const key of s.cam ?? []) {
+      const to = { ...base, ...key };
+      if (t >= key.t) { c = to; continue; }
+      if (t > key.t - key.m) return lerpCam(c, to, inOutCubic((t - (key.t - key.m)) / key.m));
+      return c;
+    }
+    return c;
+  };
+  let cam = camAt(sc, u);
+  if (prev && u < X) cam = lerpCam(camAt(prev, prev.dur), cam, inOutCubic(clamp(u / X)));
+  const zs = cam.z * D.scale;
+  const tx = cam.px - cam.fx * zs;
+  const ty = cam.py - cam.fy * zs;
+  const devOut = E && endT >= 0 ? inOutCubic(clamp(endT / E.devOut)) : 0;
+  $('dev').style.transform = `translate(${tx}px, ${ty + devOut * 60}px) scale(${zs * (1 - devOut * .05)})`;
+  $('dev').style.opacity = 1 - devOut;
+  $('end').style.visibility = E && endT >= 0 ? 'visible' : 'hidden';
+  if (E && endT >= 0) endEls.forEach((e, n) => {
+    const aa = outExpo(clamp((endT - E.inDelay - n * .1) / .8));
+    e.style.opacity = aa;
+    e.style.transform = `translateY(${(1 - aa) * 26}px)`;
+  });
+
+  // カーソル。場面の切り替わりでは画面と一緒に沈んで、次の場面の居場所に出る
+  let p = cursorAt(sc, u);
+  let cOp = 1;
+  if (prev && u < X) {
+    const kk = clamp(u / X);
+    if (kk < .5) p = cursorAt(prev, prev.dur);
+    cOp = kk < .5 ? 1 - inOutCubic(kk / .5) : inOutCubic((kk - .5) / .5);
+  }
+  if (E && endT >= 0) cOp = 0;
+  // 押す瞬間に少しだけ縮む
+  let press = 0;
+  for (const c of sc.clicks) { const d = u - c; if (d > -0.12 && d < 0.14) press = Math.max(press, 1 - Math.abs(d) / 0.13); }
+  const cs = TL.cursorSize * (1 - press * .12);
+  Object.assign(cur.style, { transform: `translate(${p[0] - 2 * cs / 26}px, ${p[1] - 1.5 * cs / 26}px) scale(${cs / 26})`, opacity: cOp });
+
+  // 押したときの輪：押した瞬間に広がって消える
+  let rshown = false;
+  for (const c of sc.clicks) {
+    const d = u - c;
+    if (d < 0 || d > 0.55) continue;
+    rshown = true;
+    const at = cursorAt(sc, c);
+    const rk = outExpo(clamp(d / 0.5));
+    const rr = TL.ringR * mix(.4, 1.6, rk);
+    Object.assign(ring.style, { left: at[0] - rr + 'px', top: at[1] - rr + 'px', width: rr * 2 + 'px', height: rr * 2 + 'px', opacity: (1 - rk) * .95 });
+  }
+  if (!rshown) ring.style.opacity = 0;
+
+  // 押す語・乗せる語の枠：寄り終えたころから出て、開いた先へ目が移るころに消える
+  const M = TL.mark;
+  let marked = false;
+  for (const mk of sc.marks ?? []) {
+    const d = u - mk.t;
+    if (d < -M.lead || d > M.out + .3) continue;
+    marked = true;
+    const aa = inOutCubic(clamp((d + M.lead) / .25)) * (1 - inOutCubic(clamp((d - M.out) / .3)));
+    const pd = M.pad;
+    Object.assign(mark.style, {
+      left: mk.box.x - pd + 'px', top: mk.box.y - pd + 'px', width: mk.box.w + pd * 2 + 'px', height: mk.box.h + pd * 2 + 'px', borderRadius: M.r + 'px',
+      opacity: aa, boxShadow: `0 0 0 4000px rgba(10, 20, 45, ${M.dim}), 0 0 0 1.5px rgba(16, 40, 90, .35)`,
+    });
+  }
+  if (!marked) mark.style.opacity = 0;
+  return 1;
+};
+</script>
+</body></html>

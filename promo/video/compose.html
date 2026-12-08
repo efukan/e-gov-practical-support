@@ -184,7 +184,7 @@ function cursorAt(sc, u) {
       const k = inOutCubic((u - (mv.t - mv.m)) / mv.m);
       const dx = mv.to[0] - p[0], dy = mv.to[1] - p[1];
       const len = Math.hypot(dx, dy);
-      const arc = Math.sin(k * Math.PI) * Math.min(60, len * 0.12);   // 手で動かしたときのように、まっすぐでなく少し弧を描く
+      const arc = Math.sin(k * Math.PI) * Math.min(22, len * 0.07);   // 手で動かしたときのように、まっすぐでなく少し弧を描く
       return [mix(p[0], mv.to[0], k) + (-dy / (len || 1)) * arc, mix(p[1], mv.to[1], k) + (dx / (len || 1)) * arc];
     }
     return p;
@@ -241,16 +241,14 @@ window.draw = async (i) => {
       l.style.opacity = e * (1 - oe);
       l.style.transform = `translateY(${(1 - e) * C.rise - oe * C.rise * .5}px)`;
     });
-    // 一覧の行：入る前は薄く、入った瞬間に金の点が満ちて、少し右へ動いて止まる
+    // 一覧の行：入る前は薄く、入ると点が金に満ちて字が白くなる（動かさない。ずれたり膨らんだりすると落ち着かなかった）
     c.checks.forEach((l, n) => {
       const ck = s.checks[n];
-      const on = outExpo(clamp((uu - ck.t) / 0.45));
+      const on = inOutCubic(clamp((uu - ck.t) / 0.4));
       l.style.opacity = parseFloat(l.style.opacity) * mix(.42, 1, on);
-      l.style.transform += ` translateX(${on * 10}px)`;
       const dot = l.firstChild;
-      dot.style.background = on > 0 ? `rgba(240, 192, 90, ${on})` : 'transparent';
-      dot.style.borderColor = on > 0 ? '#f0c05a' : 'currentColor';
-      dot.style.transform = `scale(${1 + Math.sin(clamp((uu - ck.t) / 0.4) * Math.PI) * .35})`;
+      dot.style.background = `rgba(240, 192, 90, ${on})`;
+      dot.style.borderColor = on > 0 ? `rgba(240, 192, 90, ${mix(.5, 1, on)})` : 'currentColor';
     });
   });
 
@@ -337,14 +335,16 @@ window.draw = async (i) => {
   (sc.marks ?? []).forEach((mk, n) => {
     const lead = mk.lead ?? M.lead, out = mk.out ?? M.out;
     const d = u - mk.t;
-    if (d < -lead || d > out + .3) return;
+    if (d < -lead || d > out + .35) return;
     const el = markEls[n % 2];
     used[n % 2] = true;
-    const aa = inOutCubic(clamp((d + lead) / .25)) * (1 - inOutCubic(clamp((d - out) / .3)));
+    const aa = inOutCubic(clamp((d + lead) / .35)) * (1 - inOutCubic(clamp((d - out) / .35)));
     const pd = mk.pad ?? M.pad;
+    const dim = mk.dim ?? M.dim;
     Object.assign(el.style, {
       left: mk.box.x - pd + 'px', top: mk.box.y - pd + 'px', width: mk.box.w + pd * 2 + 'px', height: mk.box.h + pd * 2 + 'px', borderRadius: M.r + 'px',
-      opacity: aa, boxShadow: `0 0 0 4000px rgba(10, 20, 45, ${(mk.dim ?? M.dim)}), 0 0 0 1.5px rgba(16, 40, 90, .35)`,
+      opacity: aa, borderColor: dim > 0 ? 'rgba(255, 255, 255, .96)' : '#1042a4', borderWidth: dim > 0 ? '3px' : '2.5px',
+      boxShadow: dim > 0 ? `0 0 0 4000px rgba(10, 20, 45, ${dim}), 0 0 0 1.5px rgba(16, 40, 90, .35)` : '0 0 0 5px rgba(16, 66, 164, .13)',
     });
   });
   markEls.forEach((el, n) => { if (!used[n]) el.style.opacity = 0; });

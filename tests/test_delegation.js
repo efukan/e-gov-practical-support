@@ -85,11 +85,16 @@ const RULE_XML = `<?xml version="1.0" encoding="UTF-8"?><Law LawType="Ministeria
 </MainProvision></LawBody></Law>`;
 
 const fetchLog = [];
+/** 開いている法律の XML の返事を止めておく（並べて読んでいるかを確かめるとき） */
+let actXmlGate = null;
 window.fetch = async (url) => {
   fetchLog.push(String(url));
   const u = String(url);
   const xml = (body) => ({ ok: true, status: 200, text: async () => body });
-  if (u.includes('/law_file/xml/501AC0000000001')) return xml(ACT_XML);
+  if (u.includes('/law_file/xml/501AC0000000001')) {
+    if (actXmlGate) await actXmlGate;
+    return xml(ACT_XML);
+  }
   if (u.includes('/law_file/xml/501CO0000000001')) return xml(ORDER_XML);
   if (u.includes('/law_file/xml/501M60000400001')) return xml(RULE_XML);
   if (u.includes('/laws?law_title=')) {
@@ -226,8 +231,24 @@ const parseXml = (s) => new window.DOMParser().parseFromString(s, 'text/xml');
     // 委任先が付くかどうかはここでは見ない（法令ひもときと同じ結果になる）
     assert.strictEqual(at('6|1|2|0.1#0').w, '政令', '細分イ（２）の「政令で定める基準」を住所で引ける');
     assert.strictEqual(t('6|2||#0'), 'テスト法施行規則:2', '文末で委任する形');
-    assert.strictEqual(at('6|2||#0').noun, '', '文末で委任する形は、見出しに主語の語を付けない');
+    assert.strictEqual(at('6|1||#0').noun, undefined, '照合の名詞句（語の途中で切れることがある）は控えに入れない');
     assert(fetchLog.some(u => u.includes('law_title=' + encodeURIComponent('テスト法施行'))), '下位法令は「◯◯施行」で一度に探す');
+  });
+
+  await test('施行令・施行規則は、開いている法律の XML を待たずに探して読み始める', async () => {
+    if (ext.citationXmlCache) ext.citationXmlCache.clear();
+    fetchLog.length = 0;
+    let open;
+    actXmlGate = new Promise(r => { open = r; });
+    const p = T.resolveFresh('501AC0000000001', '');
+    for (let i = 0; i < 20; i++) await new Promise(r => setTimeout(r, 0));
+    assert(fetchLog.some(u => u.includes('law_title=')), '法律の XML が届く前に施行令・施行規則を探している');
+    assert(fetchLog.some(u => u.includes('/law_file/xml/501CO0000000001')), '法律の XML が届く前に施行令を読み始めている');
+    open();
+    actXmlGate = null;
+    const res = await p;
+    assert.deepStrictEqual(res.children.map(c => c.title), ['テスト法施行令', 'テスト法施行規則']);
+    assert.strictEqual(fetchLog.filter(u => u.includes('law_title=')).length, 1, '題名が合っていれば探し直さない');
   });
 
   await test('本文と XML で数がずれたときは、同じ単位の同じ語で一番近いものを使う', () => {

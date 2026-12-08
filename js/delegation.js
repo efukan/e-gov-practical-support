@@ -265,10 +265,13 @@ window.egovExt = window.egovExt || {};
     if (!container) return;
     const kinds = currentKinds();
     if (!kinds) {
-      // 政令で、まだ題名が読めていない（読めたら次の処理で付ける）。付いていた印は外す
+      // 政令で、まだ題名が読めていない。付いていた印は外し、全体を付ける処理なら少し後にやり直す
+      // （後から描かれた条は content.js の同期処理で付くが、それまでに描かれていた条には付かないため）
       delegLayer.clear();
+      if (!targetContainer) retryWhenTitleReady();
       return;
     }
+    titleRetries = 0;
     ext.watchTextHighlightRoot(targetContainer ? ext.getLawContainer() : container);
     const blocks = ext.collectLeafBlocks(container, targetContainer);
     const process = (block) => {
@@ -284,8 +287,26 @@ window.egovExt = window.egovExt || {};
     }
   };
 
+  /** 題名を待ってやり直した回数と、そのタイマー（施行令でない政令では題名が読めても付けないので、回数で打ち切る） */
+  let titleRetries = 0;
+  let titleRetryTimer = 0;
+
+  function retryWhenTitleReady() {
+    const lawId = ext.getLawIdFromUrl ? ext.getLawIdFromUrl(window.location.href) : '';
+    if (lawTypeOfId(lawId) !== 'CabinetOrder' || currentTitle() || titleRetries >= 10) return;
+    titleRetries++;
+    clearTimeout(titleRetryTimer);
+    titleRetryTimer = setTimeout(() => {
+      titleRetryTimer = 0;
+      if (isActive()) ext.enableDelegationMarks();
+    }, 800);
+  }
+
   /** 印・ポップアップ・マウスの形を外す */
   ext.disableDelegationMarks = function() {
+    clearTimeout(titleRetryTimer);
+    titleRetryTimer = 0;
+    titleRetries = 0;
     if (ext.cancelTask) ext.cancelTask('delegation');
     markGen++;
     delegLayer.clear();
@@ -641,15 +662,32 @@ window.egovExt = window.egovExt || {};
     return p;
   }
 
+  /**
+   * 施行令・施行規則を探して読む（題名で探し、見つかったものの XML を並べて読む）
+   * @returns {Promise<{children: Object[], docs: Document[]}>}
+   */
+  async function loadChildren(titles, asof) {
+    const children = await findChildren(titles, asof);
+    const docs = await Promise.all(children.map(c => fetchLawXml(c.lawId, asof)));
+    return { children, docs };
+  }
+
   async function resolveFresh(lawId, asof) {
     const core = ext.delegCore;
+    // 開いている法令と施行令・施行規則は、どれも大きいと 1 本に数秒かかる（2026-12-08、建築基準法で 6〜10 秒）。
+    // 順に読むと待ちが足し算になるので、施行令・施行規則はページの題名と法令 ID の種別から探し始め、開いている法令と並べて読む。
+    // XML の題名から決めた探し先と違っていたら（題名が読めない・略称が付いているなど）、その探し先で読み直す
+    const pageTitles = childTitles({ title: currentTitle(), lawType: lawTypeOfId(lawId) || '' });
+    const early = pageTitles.length ? loadChildren(pageTitles, asof) : null;
+    // 使わないことになった先読みの失敗を、未処理の拒否として残さない
+    if (early) early.catch(() => {});
     const doc = await fetchLawXml(lawId, asof);
     const opened = lawMetaOf(doc);
     const kinds = opened.lawType === 'Act' ? ALL_KINDS : ['MinisterialOrdinance', 'Rule'];
     const phrases = core.findDelegationPhrases(xmlUnits(doc), kinds);
     const titles = childTitles(opened);
-    const children = await findChildren(titles, asof);
-    const docs = await Promise.all(children.map(c => fetchLawXml(c.lawId, asof)));
+    const sameTitles = early && titles.length === pageTitles.length && titles.every((t, i) => t === pageTitles[i]);
+    const { children, docs } = await (sameTitles ? early : loadChildren(titles, asof));
     const receiptsByLaw = children.map((c, i) => ({
       lawMeta: { lawId: c.lawId, lawType: c.lawType },
       receipts: core.findReceipts(xmlUnits(docs[i]), aliasesFor(docs[i], opened, c))
@@ -671,8 +709,6 @@ window.egovExt = window.egovExt || {};
       const chosen = r.chosen || (r.xref && r.xref.chosen) || null;
       const hit = {
         w: r.word,
-        // 見出しの「政令で定める◯◯」の◯◯。文末で委任する形（「…の適用については、政令で定める。」）の名詞句は前にある主語なので付けない
-        noun: r.sentenceFinal || r.procedural ? '' : (r.noun || ''),
         conf: r.chosen ? r.confidence : ((r.xref && r.xref.confidence) || 'none')
       };
       if (chosen) hit.target = targetOf(chosen.law, chosen.article, chosen.top.receipt.unit);
@@ -808,9 +844,13 @@ window.egovExt = window.egovExt || {};
     };
   }
 
-  function headView(word, noun, conf) {
+  /**
+   * 見出し（「政令で定める」の委任先）。照合の名詞句（hit.noun）は付けない——照合のための切り出しで、
+   * 「技術上の基準」が「技術上」になるなど語の途中で切れる（法令ひもときも見出しは押した文言だけ）
+   */
+  function headView(word, conf) {
     const head = el('div', 'egov-ext-deleg-head');
-    head.appendChild(el('span', 'egov-ext-deleg-phrase', `「${word}で定める${noun || ''}」の委任先`));
+    head.appendChild(el('span', 'egov-ext-deleg-phrase', `「${word}で定める」の委任先`));
     if (conf === 'medium') {
       const badge = el('span', 'egov-ext-deleg-badge', '推定');
       badge.title = '委任を受けている書きぶりがはっきりしないため、参照のしかたから選んだ条です';
@@ -846,6 +886,7 @@ window.egovExt = window.egovExt || {};
           box.appendChild(fallbackLink(child, t));
         }
         repositionTip(box);
+        scrollToTarget(box);
       })
       .catch(() => {
         box.textContent = '';
@@ -864,6 +905,27 @@ window.egovExt = window.egovExt || {};
     if (!tip || !tip.anchor || !part.isConnected || !tip.el.contains(part)) return;
     const scroller = tip.el.querySelector('.egov-ext-tip-scroll');
     if (scroller && scroller.firstChild) tip.update(scroller.firstChild);
+  }
+
+  /**
+   * 受けている項・号がポップアップの見える所に無ければ、そこまで中を送る（第七条第五項のように、条の頭からでは見えないことがある）。
+   * 条の見出しから見えているときは送らない
+   * @param {Element} part - 委任先のプレビュー
+   */
+  function scrollToTarget(part) {
+    const tip = ext.delegationTooltip;
+    if (!tip || !part.isConnected || !tip.el.contains(part)) return;
+    const scroller = tip.el.querySelector('.egov-ext-tip-scroll');
+    const target = part.querySelector('.egov-ext-preview-item--target') || part.querySelector('.egov-ext-preview-paragraph--target');
+    if (!scroller || !target) return;
+    const sr = scroller.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    if (tr.top >= sr.top && tr.bottom <= sr.bottom) return;
+    // 受けている所が下端に収まるだけ送る（見出しの「推定」・委任先の法令名をなるべく残す）。
+    // 受けている所が高くて収まらないときは、その頭が上端の少し下に来るところで止める
+    const toBottom = tr.bottom - sr.bottom + 12;
+    const toTop = tr.top - sr.top - 24;
+    scroller.scrollTop += Math.max(0, Math.min(toBottom, toTop));
   }
 
   function fallbackLink(child, t) {
@@ -929,11 +991,11 @@ window.egovExt = window.egovExt || {};
   function resultView(res, hit, mark, unit) {
     const root = el('div', 'egov-ext-deleg');
     if (!hit) {
-      root.appendChild(headView(mark.word, '', 'none'));
+      root.appendChild(headView(mark.word, 'none'));
       root.appendChild(el('div', 'egov-ext-deleg-msg', 'この文言は照合できませんでした（読替えの字句の中の文言などは数えていません）。'));
       return root;
     }
-    root.appendChild(headView(hit.w, hit.noun, hit.target ? hit.conf : 'none'));
+    root.appendChild(headView(hit.w, hit.target ? hit.conf : 'none'));
     if (!hit.target) {
       root.appendChild(notFoundView(res));
       return root;
@@ -951,7 +1013,7 @@ window.egovExt = window.egovExt || {};
 
   function errorView(mark, err, retry) {
     const root = el('div', 'egov-ext-deleg');
-    root.appendChild(headView(mark.word, '', 'none'));
+    root.appendChild(headView(mark.word, 'none'));
     const msg = el('div', 'egov-ext-deleg-msg', `委任先を探せませんでした（${err && err.message ? err.message : 'e-Gov法令検索に届きません'}）。`);
     const b = el('button', 'egov-ext-deleg-retry', 'もう一度探す');
     b.type = 'button';
@@ -972,7 +1034,7 @@ window.egovExt = window.egovExt || {};
     const tip = ensureTooltip();
     const anchor = anchorForMark(mark);
     const loading = el('div', 'egov-ext-deleg');
-    loading.appendChild(headView(mark.word, '', 'none'));
+    loading.appendChild(headView(mark.word, 'none'));
     loading.appendChild(el('div', 'egov-ext-deleg-loading', '委任先を探しています（施行令・施行規則を e-Gov法令検索から読み込んでいます）…'));
     tip.hide(true);
     tip.show(anchor, loading, true);

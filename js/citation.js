@@ -1629,7 +1629,8 @@ window.egovExt = window.egovExt || {};
 
             const rawItNum = (it['-Num'] || '').toString().trim();
             const normItNum = rawItNum.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
-            if (targetItNum && (normItNum === targetItNum || (targetItNum === String(itIdx + 1)))) {
+            // 号は、目的の項の中のものだけに印を付ける（項を指していれば、ほかの項の同じ番号の号には付けない）
+            if (targetItNum && (!targetPrNum || isTargetPr) && (normItNum === targetItNum || (targetItNum === String(itIdx + 1)))) {
               itemDiv.classList.add('egov-ext-preview-item--target');
             }
 

@@ -351,6 +351,22 @@ check('定義語の抽出とハイライト', async () => true);
     return 'Subitem2 OK';
   });
 
+  check('renderArticlePreview は、指した項の中の号だけに印を付ける（ほかの項の同じ番号の号には付けない）', () => {
+    const para = (num, text) => ({
+      '-Num': num,
+      ParagraphNum: num === '1' ? '' : num,
+      ParagraphSentence: { Sentence: [{ '#text': `第${num}項の文` }] },
+      Item: [{ '-Num': '1', ItemTitle: '一', ItemSentence: { Sentence: [{ '#text': text }] } }]
+    });
+    const content = { ArticleTitle: '第百四十八条', Paragraph: [para('1', '一項一号'), para('2', '二項一号'), para('3', '三項一号')] };
+    const dom = ext._testCitation.renderArticlePreview(content, [], '建築基準法施行令', '第百四十八条第三項第一号', '', 'Mp-At_148-Pr_3-It_1');
+    const items = Array.from(dom.querySelectorAll('.egov-ext-preview-item--target')).map(e => e.textContent);
+    if (items.length !== 1 || !items[0].includes('三項一号')) throw new Error('印の付いた号: ' + JSON.stringify(items));
+    const paras = dom.querySelectorAll('.egov-ext-preview-paragraph--target');
+    if (paras.length !== 1 || !paras[0].textContent.includes('第3項の文')) throw new Error('印の付いた項が違う');
+    return '第3項第1号だけ';
+  });
+
   check('activePreviewLink と inFlightFetches が正常に初期化されている', () => {
     if (ext._testCitation.activePreviewLink !== null) {
       throw new Error('activePreviewLink が初期化されていない');

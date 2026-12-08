@@ -116,6 +116,16 @@ const hlRect = (name, within, text, nth = 0) => `(() => { const h = CSS.highligh
   h.forEach(r => { if (!root.contains(r.startContainer)) return; const rg = document.createRange(); rg.setStart(r.startContainer, r.startOffset); rg.setEnd(r.endContainer, r.endOffset);
     if (rg.toString() !== ${JSON.stringify(text)}) return; const b = rg.getClientRects()[0]; if (b && b.top > 120 && b.bottom < ${VH}) out.push({ x: b.left, y: b.top, w: b.width, h: b.height }); });
   out.sort((a, b) => a.y - b.y || a.x - b.x); return out[${nth}] || null; })()`;
+/** 要素（id）の中で text が n 番目に出る所の箱（行をまたぐときは最初の行の分） */
+const textRect = (within, text, nth = 0) => `(() => { const root = document.getElementById(${JSON.stringify(within)}); const tw = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let n = 0; const want = ${JSON.stringify(text)};
+  while (tw.nextNode()) { const v = tw.currentNode.nodeValue; let i = v.indexOf(want);
+    while (i >= 0) { if (n++ === ${nth}) { const rg = document.createRange(); rg.setStart(tw.currentNode, i); rg.setEnd(tw.currentNode, i + want.length);
+      const b = rg.getClientRects()[0]; return b ? { x: b.left, y: b.top, w: b.width, h: b.height } : null; } i = v.indexOf(want, i + 1); } }
+  return null; })()`;
+/** いちばん上に出ているポップアップの見出しの帯の箱（押した語 → 開いた条、と目で追えるよう、開いた後に枠で示す） */
+const tipHead = `(() => { const t = [...document.querySelectorAll('.egov-ext-tip.visible')].pop(); if (!t) return null;
+  const h = t.querySelector('.egov-ext-tip-header'); if (!h) return null; const b = h.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`;
 const elRect = (js) => `(() => { const el = ${js}; if (!el) return null; const b = el.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`;
 
 // ------------------------------------------------------------------
@@ -148,15 +158,26 @@ const SCENES = {
     await align('Mp-Ch_1-At_6', 150);
     await move(...cursor);
     await shot('拡張の加工なし');
+    // 入れるたびに、本文で変わった所の一例の箱を控える（動画では、ボタンではなく本文に寄って、そこを枠で囲む。
+    // ボタンを押す動きだけでは何が変わったか分かりにくかった。2026-12-08 利用者）
+    const example = { horizontal: ['第６条', 0], dim: ['（増築しようとする場合においては', 0], conjunction: ['若しくは', 0], definition: ['建築物', 1] };   // 建築物の 0 番目は条の見出し（下線が無い）
+    const tg = [];
     for (const k of ['horizontal', 'dim', 'conjunction', 'definition']) {
       const r = await ev(elRect(`document.querySelector('[data-key="${k}"]')`));
-      marks[k] = r;
+      tg.push(r);
       await click(r.x + r.w / 2, r.y + r.h / 2);
       await sleep(1500);
       await idle();
+      await move(900, 112);   // ボタンのマウスを乗せた色が写らないよう、題名の行の空いた所へ
       await align('Mp-Ch_1-At_6', 150);   // 字が変わって折り返しが動いても、条の頭を同じ高さに置く（状態を溶かしてつなぐので）
+      const ex = await ev(textRect('Mp-Ch_1-At_6', ...example[k]));
+      if (!ex) throw new Error(`${k} の例（${example[k][0]}）が本文に見つかりません`);
+      marks[k] = ex;
       await shot(`${k} を入れた`);
     }
+    // 右上の 4 つのボタンをまとめた箱（最後に引いて、ここで切り替えられることを示す）
+    const x0 = Math.min(...tg.map((r) => r.x)), y0 = Math.min(...tg.map((r) => r.y));
+    marks.toggles = { x: x0, y: y0, w: Math.max(...tg.map((r) => r.x + r.w)) - x0, h: Math.max(...tg.map((r) => r.y + r.h)) - y0 };
     await setSettings(DEFAULTS);
   },
   // 2. 参照先を、その場で：施行令第137条の「法第52条第1項」にマウスを乗せる
@@ -170,6 +191,7 @@ const SCENES = {
     marks.word = r;
     await move(r.x + r.w * 0.45, r.y + r.h * 0.6);
     await waitFor(tipReady, 30000, '参照のポップアップ');
+    marks.head = await ev(tipHead);
     await shot('参照先が出た');
   },
   // 3. 定義語：第6条の「大規模の修繕」にマウスを乗せる
@@ -184,6 +206,7 @@ const SCENES = {
     marks.word = r;
     await move(r.x + r.w * 0.5, r.y + r.h * 0.6);
     await waitFor(tipReady, 30000, '定義のポップアップ');
+    marks.head = await ev(tipHead);
     await shot('定義が出た');
   },
   // 4. 被引用：第6条の「引用」にマウスを乗せ、一覧の行にマウスを乗せて本文を横に出す
@@ -208,6 +231,7 @@ const SCENES = {
     await move(item.x + Math.min(item.w * 0.35, 90), item.y + item.h * 0.55);
     await sleep(600);
     await waitFor(`document.querySelectorAll('.egov-ext-tip.visible').length >= 2 && ${tipReady}`, 30000, '引用元の本文');
+    marks.head = await ev(tipHead);
     await shot(`引用元の本文が出た（${item.t}）`);
   },
   // 5. 委任先：第2条第7号（耐火構造）の「政令で定める」を押す → 施行令第107条
@@ -222,6 +246,7 @@ const SCENES = {
     marks.word = r;
     await click(r.x + r.w * 0.5, r.y + r.h * 0.6);
     await waitFor(tipReady, 90000, '委任先のポップアップ');
+    marks.head = await ev(tipHead);
     await shot('委任先が出た');
   }
 };

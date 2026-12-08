@@ -8,7 +8,10 @@
 //   states  [{t, shot, fade}]   … t 秒から、撮った状態 shot を出す（前の状態から fade 秒で溶かす）
 //   moves   [{t, m, to}]        … カーソルが t 秒に to へ着く（m 秒かけて動く）。to は [x, y] か "shot:N"（その状態を撮ったときのマウスの位置）か "mark:名前"（箱の真ん中）
 //   clicks  [t]                 … 押した時刻（輪が広がる・音が鳴る）
-//   marks   [{t, box}]          … 押す語・乗せる語の白い枠（box は撮ったときに控えた箱の名前）
+//   marks   [{t, box, lead, out, pad, dim}] … 押す語・乗せる語・開いた条の見出しの白い枠（box は撮ったときに控えた箱の名前。t の lead 秒前から out 秒後まで）
+//   checks  [{text, t}]         … 見出しの下の一覧。t 秒に点く（最初の場面で、入った機能を言葉でも示す）
+//   sounds  [t]                 … 押さずに音だけ鳴らす時刻
+//   cursor  false               … カーソルを出さない
 //   cam     [{t, m, z, fx, fy, px, py}] … 画面の点 (fx, fy) を舞台の (px, py) に倍率 z で置く。fx・fy は "mark:名前" でもよい
 import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, rmSync, cpSync, existsSync } from 'node:fs';
@@ -53,7 +56,8 @@ for (const sc of spec.scenes) {
     return c;
   });
   sc.clicks = sc.clicks ?? [];
-  sc.taps = sc.clicks.map((t) => ({ t }));   // music.py は taps の t で音を鳴らす
+  // music.py は taps の t で音を鳴らす。押した時刻のほか、押さずに音だけ鳴らす時刻（sounds。最初の場面で機能が入る時刻）も
+  sc.taps = [...sc.clicks, ...(sc.sounds ?? [])].sort((a, b) => a - b).map((t) => ({ t }));
   sc.start = start;
   start += sc.dur;
   console.log(`${sc.key}: ${sc.start.toFixed(2)}〜${start.toFixed(2)} 秒（状態 ${sc.states.length}・押す ${sc.clicks.length}）`);

@@ -47,7 +47,7 @@ for (const sc of spec.scenes) {
     if (kind === 'mark') { const b = box(name); return [b.x + b.w / 2, b.y + b.h * 0.6]; }
     throw new Error(`${sc.key}: 位置 ${v} が読めない`);
   };
-  // 最初のカーソルは、撮ったときの居場所（右下の余白）ではなく本文の上に置く（画面写真にカーソルは写らないので、どこでもよい）
+  // 最初のカーソルは、撮ったときの居場所（右下の余白）ではなく場面ごとの cursor0（押す語の近く）に置く（画面写真にカーソルは写らないので、どこでもよい）
   sc.cursor0 = point(sc.cursor0 ?? spec.cursor0 ?? 'shot:0');
   sc.moves = (sc.moves ?? []).map((m) => ({ ...m, to: point(m.to) }));
   sc.marks = (sc.marks ?? []).map((m) => ({ ...m, box: box(m.box) }));

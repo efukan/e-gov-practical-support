@@ -329,7 +329,7 @@ window.draw = async (i) => {
   }
   if (!rshown) ring.style.opacity = 0;
 
-  // 押す語・乗せる語の枠：寄り終えたころから出て、開いた先へ目が移るころに消える
+  // 押す語・乗せる語・開いた条の見出しの枠：t の lead 秒前から出て、out 秒後から消える。dim が 0 なら窓を暗くせず紺の線だけ
   const M = TL.mark;
   const used = [false, false];
   (sc.marks ?? []).forEach((mk, n) => {

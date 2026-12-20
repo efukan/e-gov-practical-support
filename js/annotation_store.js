@@ -377,14 +377,12 @@ window.egovExt = window.egovExt || {};
         const written = await writeAll(merged, target);
         if (!written.ok) return written;
         await chrome.storage.local.set({ [ext.ANNOTATION_MODE_KEY]: target });
-        // 移し終えてから、元の保存先から消す
+        // 端末の中から同期へ移したときは、移し終えてから端末の中の分を消す。
+        // 同期から端末の中へ移したときは、同期の分を消さない。保存先の設定は端末ごとなので、
+        // 同期のまま使っている他の端末があると、ここで消した分がそちらからも消えてしまう
         if (current === 'local') {
           const keys = Array.from(sourceByLaw.keys()).map(id => LOCAL_PREFIX + id);
           if (keys.length) await chrome.storage.local.remove(keys);
-        } else {
-          const keys = [];
-          sourceByLaw.forEach((list, lawId) => list.forEach(a => keys.push(syncKey(lawId, a.id))));
-          if (keys.length) await chrome.storage.sync.remove(keys);
         }
         return Object.assign({ ok: true }, written);
       } catch (e) {

@@ -769,7 +769,11 @@ async function main() {
     assert.strictEqual(exported.format, 'egov-himotoki-annotations');
     assert.strictEqual(exported.laws[LAW].length, 2);
     assert.strictEqual((await ext.setAnnotationMode('local')).ok, true, '端末の中に戻せる');
-    assert(!Object.keys(storage.sync.mem).some(k => k.startsWith('egovMk:')), '戻したら同期からは消す');
+    // 同期から端末の中へ戻しても、同期の分は消さない。保存先の設定は端末ごとなので、
+    // 同期のまま使っている他の端末から消えてしまう（2026-12-20 の一覧の不具合2）
+    const syncKeysAfter = Object.keys(storage.sync.mem).filter(k => k.startsWith('egovMk:')).sort();
+    assert.deepStrictEqual(syncKeysAfter, ['egovMk:' + LAW + ':a2', 'egovMk:' + LAW + ':a3'], '戻しても同期の分は消さない（他の端末のため）');
+    assert.strictEqual(storage.local.mem['egovNotes:' + LAW].length, 2, '端末の中に写してある');
     await ext.removeAnnotation(LAW, 'a3');
     const old = JSON.parse(JSON.stringify(exported));
     old.laws[LAW].forEach(a => { a.u = 1; a.m = '古い'; });

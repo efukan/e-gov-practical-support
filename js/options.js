@@ -67,7 +67,7 @@ async function setupAnnotationPanel() {
         } else {
           setStatus(target === 'sync'
             ? `保存先を「ブラウザの同期」にし、${result.items || 0} 件を移しました。`
-            : '保存先を「この端末の中だけ」にし、同期していた分をこの端末へ移しました。');
+            : '保存先を「この端末の中だけ」にし、同期していた分をこの端末へ写しました。同期の分は、同期している他の端末で使えるよう、消さずに残しています。');
         }
         await refresh();
       } finally {

@@ -433,15 +433,15 @@ window.egovExt = window.egovExt || {};
   }
 
   /**
-   * 参照条文プレビューを無効化（非表示・破棄）する。
+   * 参照条文プレビューを無効化（非表示）する。
+   * ポップアップは壊さずに残し、次に有効にしたときも同じものを使い回す（被引用・定義語のポップアップと同じ）。
+   * ホバーの登録（bindHoverTooltip）は外せないので、壊して作り直すと、オフ→オンのたびに古いポップアップの登録が
+   * 残って先に使われ、読み込み中のまま残るポップアップと新しいポップアップが重なって出ていた。
+   * オフの間は登録の isEnabled（設定と条文ページかどうか）で止まる
    */
   ext.disablePopup = function() {
     if (ext.referenceTooltip) {
       ext.referenceTooltip.hide(true);
-      if (ext.referenceTooltip.destroy) {
-        ext.referenceTooltip.destroy();
-      }
-      ext.referenceTooltip = null;
     }
   };
 
@@ -454,6 +454,7 @@ window.egovExt = window.egovExt || {};
       ext.disablePopup();
       return;
     }
+    // 作って登録するのは最初の1回だけ（オフ→オンや、法令以外のページを経て戻ったときは使い回す）
     if (ext.referenceTooltip) return;
 
     ext.referenceTooltip = ext.createTooltip({ variant: 'reference' });

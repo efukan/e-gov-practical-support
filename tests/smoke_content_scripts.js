@@ -1138,6 +1138,64 @@ check('定義語の抽出とハイライト', async () => true);
     }
   });
 
+  // 2026-12-20 の一覧の不具合4: 参照ポップアップをオフ→オンにしても、古いポップアップの登録が残って
+  // 読み込み中のまま残るポップアップと新しいポップアップが重なって出たり、Esc で閉じなかったりしない
+  await check('参照ポップアップをオフ→オンにしても、ポップアップは1枚だけ出て、返事が入り、Esc で閉じる', async () => {
+    const originalGlobalFetch = global.fetch;
+    const originalWindowFetch = window.fetch;
+    const slowFetch = makeSlowExternalFetch('切替テスト法', '切替テストの本文です。');
+    global.fetch = slowFetch;
+    window.fetch = slowFetch;
+    try {
+      ext.settings.global = true;
+      ext.settings.popup = true;
+      ext.enablePopup();
+      const first = ext.referenceTooltip;
+
+      // 設定でオフ → オン（法令以外のページを経て戻ったときも同じ呼ばれ方をする）を2回くり返す
+      for (let i = 0; i < 2; i++) {
+        ext.settings.popup = false;
+        ext.disablePopup();
+        ext.settings.popup = true;
+        ext.enablePopup();
+      }
+      if (ext.referenceTooltip !== first) {
+        throw new Error('オフ→オンでポップアップを作り直している');
+      }
+
+      const linkA = document.createElement('a');
+      linkA.href = 'https://laws.e-gov.go.jp/law/999AC0000000005#Mp-At_3';
+      linkA.textContent = '切替テスト法第三条';
+      document.body.appendChild(linkA);
+
+      linkA.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 330 + 650));
+      const visibleTips = Array.from(document.querySelectorAll('.egov-ext-tip--reference'))
+        .filter(el => el.classList.contains('visible'));
+      if (visibleTips.length !== 1) {
+        throw new Error(`参照ポップアップが ${visibleTips.length} 枚出ている`);
+      }
+      if (visibleTips[0] !== ext.referenceTooltip.el) {
+        throw new Error('今の参照ポップアップでない古いものが出ている');
+      }
+      if (!(visibleTips[0].textContent || '').includes('切替テストの本文です')) {
+        throw new Error(`返事が入らず読み込み中のまま: ${visibleTips[0].textContent}`);
+      }
+
+      document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      const stillVisible = Array.from(document.querySelectorAll('.egov-ext-tip--reference'))
+        .filter(el => el.classList.contains('visible'));
+      if (stillVisible.length !== 0) {
+        throw new Error('Esc で閉じない参照ポップアップが残っている');
+      }
+      linkA.remove();
+      return 'オフ→オンを2回しても1枚だけ出て、Esc で閉じる';
+    } finally {
+      global.fetch = originalGlobalFetch;
+      window.fetch = originalWindowFetch;
+    }
+  });
+
   check('isSelfGeneratedElement が拡張機能の自作UIおよび子孫要素を確実に識別し再帰走査を防止する', () => {
     const { isSelfGeneratedElement } = ext._testContent;
 

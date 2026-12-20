@@ -280,12 +280,6 @@ window.egovExt = window.egovExt || {};
 
 
   /**
-   * 現在非同期ロード中の他法令リンク要素
-   * @type {HTMLAnchorElement|null}
-   */
-  let activeExternalLink = null;
-
-  /**
    * 他法令リンクの解析結果キャッシュ（同一リンクへのホバー時の再探索をO(1)化）
    * @type {WeakMap<HTMLAnchorElement, {lawName: string, path: string}>}
    */
@@ -387,7 +381,16 @@ window.egovExt = window.egovExt || {};
    * @param {string} path
    */
   async function fetchAndPopulateExternalPreview(link, lawId, objectId, lawName, path) {
-    activeExternalLink = link;
+    /**
+     * 返事が来たとき、まだこのリンクのポップアップを出している（または出す待ちの）ときだけ中身を入れる。
+     * マウスを離して閉じた後や、別のリンクのポップアップに替わった後に返事が来ても、出し直したり上書きしたりしない
+     * @returns {Object|null} 中身を入れてよいときはツールチップ
+     */
+    const targetTip = () => {
+      const tip = ext.referenceTooltip;
+      if (!tip || !link.isConnected) return null;
+      return (tip.anchor === link || tip.pendingAnchor === link) ? tip : null;
+    };
 
     try {
       if (!ext.getOrFetchArticlePreview) {
@@ -403,12 +406,9 @@ window.egovExt = window.egovExt || {};
         ext.applyHorizontalConversion(displayDOM);
       }
 
-      // まだこのリンクにユーザーが注目している場合（ホバー中・待機中・またはツールチップ表示中）
-      const tip = ext.referenceTooltip;
-      const isTargetActive = link.isConnected && ((activeExternalLink === link) ||
-        (tip && (tip.anchor === link || tip.pendingAnchor === link)));
-
-      if (isTargetActive && tip) {
+      // まだこのリンクのポップアップを出している（または出す待ちの）場合だけ
+      const tip = targetTip();
+      if (tip) {
         const renderedDOM = displayDOM === previewDOM ? previewDOM.cloneNode(true) : displayDOM;
         if (tip.el.classList.contains('visible')) {
           tip.update(renderedDOM);
@@ -418,11 +418,8 @@ window.egovExt = window.egovExt || {};
         }
       }
     } catch (err) {
-      const tip = ext.referenceTooltip;
-      const isTargetActive = link.isConnected && ((activeExternalLink === link) ||
-        (tip && (tip.anchor === link || tip.pendingAnchor === link)));
-
-      if (isTargetActive && tip) {
+      const tip = targetTip();
+      if (tip) {
         const errorFrag = ext.createErrorView
           ? ext.createErrorView(lawName, path, err.message, link.href)
           : document.createTextNode(err.message);

@@ -1013,6 +1013,131 @@ check('定義語の抽出とハイライト', async () => true);
     return 'キャッシュ済みリンクのゼロ待ち時間プレビュー表示を確認';
   });
 
+  // 2026-12-20 の一覧の不具合3: 他法令リンクの読み込み中に離したり別のリンクへ移ったりしたとき、
+  // 遅れて来た返事で、マウスの無い所にポップアップを出し直したり、別のリンクの中身を上書きしたりしない
+  const makeSlowExternalFetch = (lawTitle, body) => async () => {
+    await new Promise(r => setTimeout(r, 600));
+    return {
+      ok: true,
+      text: async () => '',
+      json: async () => ({
+        result: {
+          success: true,
+          inyo_text_data: {
+            isHTML: false,
+            LawTitle: lawTitle,
+            InyoResult_array: [{
+              ObjectId: '#Mp-At_3',
+              Type: 'Article',
+              Content: {
+                ArticleTitle: '第三条',
+                Paragraph: [{ ParagraphNum: '', ParagraphSentence: { Sentence: [{ '#text': body }] } }]
+              }
+            }]
+          }
+        }
+      })
+    };
+  };
+
+  await check('他法令リンクの読み込み中に離すと、返事が来てもポップアップを出し直さない', async () => {
+    const originalGlobalFetch = global.fetch;
+    const originalWindowFetch = window.fetch;
+    const slowFetch = makeSlowExternalFetch('離脱テスト法', '離脱テストの本文です。');
+    global.fetch = slowFetch;
+    window.fetch = slowFetch;
+    try {
+      ext.settings.global = true;
+      ext.settings.popup = true;
+      ext.enablePopup();
+      ext.referenceTooltip.hide(true);
+
+      const linkA = document.createElement('a');
+      linkA.href = 'https://laws.e-gov.go.jp/law/999AC0000000003#Mp-At_3';
+      linkA.textContent = '離脱テスト法第三条';
+      document.body.appendChild(linkA);
+
+      linkA.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 330));
+      if (!(ext.referenceTooltip.el.textContent || '').includes('読み込み中')) {
+        throw new Error('読み込み中の表示が出ていない');
+      }
+      // 読み込み中に離す
+      linkA.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+      await new Promise(r => setTimeout(r, 300));
+      if (ext.referenceTooltip.el.classList.contains('visible')) {
+        throw new Error('離した後に閉じていない');
+      }
+      // 返事が来るまで待つ（ホバー開始から約 900ms）
+      await new Promise(r => setTimeout(r, 450));
+      if (ext.referenceTooltip.el.classList.contains('visible')) {
+        throw new Error('離した後に返事が来て、マウスの無い所にポップアップが出た');
+      }
+      linkA.remove();
+      return '離した後の返事では出し直さない';
+    } finally {
+      global.fetch = originalGlobalFetch;
+      window.fetch = originalWindowFetch;
+    }
+  });
+
+  await check('他法令リンクの読み込み中に同じ法令の中のリンクへ移ると、遅れて来た返事で中身を上書きしない', async () => {
+    const originalGlobalFetch = global.fetch;
+    const originalWindowFetch = window.fetch;
+    const slowFetch = makeSlowExternalFetch('上書きテスト法', '上書きテストの本文です。');
+    global.fetch = slowFetch;
+    window.fetch = slowFetch;
+    try {
+      ext.settings.global = true;
+      ext.settings.popup = true;
+      ext.enablePopup();
+      ext.referenceTooltip.hide(true);
+
+      const linkA = document.createElement('a');
+      linkA.href = 'https://laws.e-gov.go.jp/law/999AC0000000004#Mp-At_3';
+      linkA.textContent = '上書きテスト法第三条';
+      const linkB = document.createElement('a');
+      linkB.href = '#Mp-At_2';
+      linkB.textContent = '第二条';
+      document.body.appendChild(linkA);
+      document.body.appendChild(linkB);
+
+      linkA.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 330));
+      // 読み込み中に、同じ法令の中のリンク B へ移る
+      linkA.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: linkB }));
+      linkB.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, relatedTarget: linkA }));
+      await new Promise(r => setTimeout(r, 330));
+      const shownB = ext.referenceTooltip.el.textContent || '';
+      if (!ext.referenceTooltip.el.classList.contains('visible') || !shownB.includes('個人情報取扱事業者は')) {
+        throw new Error(`B のプレビューが出ていない: ${shownB}`);
+      }
+      // A の返事が来るまで待つ（A のホバー開始から約 900ms）
+      await new Promise(r => setTimeout(r, 400));
+      const after = ext.referenceTooltip.el.textContent || '';
+      if (after.includes('上書きテストの本文です')) {
+        throw new Error('A の返事で B のプレビューが上書きされた');
+      }
+      if (!after.includes('個人情報取扱事業者は')) {
+        throw new Error(`B のプレビューが残っていない: ${after}`);
+      }
+      // 返事は控えに入っているので、A に乗せ直せばすぐ出る
+      linkB.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: linkA }));
+      linkA.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true, relatedTarget: linkB }));
+      await new Promise(r => setTimeout(r, 330));
+      if (!(ext.referenceTooltip.el.textContent || '').includes('上書きテストの本文です')) {
+        throw new Error('A に乗せ直しても控えの中身が出ない');
+      }
+      ext.referenceTooltip.hide(true);
+      linkA.remove();
+      linkB.remove();
+      return '別のリンクへ移った後の返事では上書きしない';
+    } finally {
+      global.fetch = originalGlobalFetch;
+      window.fetch = originalWindowFetch;
+    }
+  });
+
   check('isSelfGeneratedElement が拡張機能の自作UIおよび子孫要素を確実に識別し再帰走査を防止する', () => {
     const { isSelfGeneratedElement } = ext._testContent;
 

@@ -15,8 +15,12 @@ window.egovExt = window.egovExt || {};
   const REFER_CLAUSE_HALF_NUM_REGEX = /第([0-9]+)(条|條|項|号|章|節|款|目|編|表|別表)/g;
   const PREV_NEXT_CLAUSE_REGEX = /([前次])([一二三四五六七八九十百]+)(条|條|項|号)/g;
   const SPECIAL_TABLE_STYLE_REGEX = /((?:別表|様式)第)([一二三四五六七八九十百千万億兆〇]+)/g;
-  const SUB_BRANCH_NUM_KANJI_REGEX = /([条條項号章節款目編表別表様式０-９])の([一二三四五六七八九十百千万億兆〇]+)/g;
-  const SUB_BRANCH_NUM_HALF_REGEX = /([条條項号章節款目編表別表様式０-９])の([0-9]+)/g;
+  // 枝番の後ろに来てよいもの。これ以外が続く「の＋漢数字」は枝番でなく言葉の一部なので変えない
+  // （「前条の一部」「同項の一般」「第四条の一時金」「同条の三月」「同項の三分の一」など）。
+  // 「か」「ま」は「三か月」を変えないよう、「から」「まで」の形でだけ認める
+  const SUB_BRANCH_FOLLOW = '(?=[条條項号第の及又若並各中等本前後関にをはがとも、。，．・（）()「」『』〔〕［］\\[\\]\\s　]|から|まで|ただし|$)';
+  const SUB_BRANCH_NUM_KANJI_REGEX = new RegExp('([条條項号章節款目編表別表様式０-９])の([一二三四五六七八九十百千万億兆〇]+)' + SUB_BRANCH_FOLLOW, 'g');
+  const SUB_BRANCH_NUM_HALF_REGEX = new RegExp('([条條項号章節款目編表別表様式０-９])の([0-9]+)' + SUB_BRANCH_FOLLOW, 'g');
   const ITEM_TITLE_PATTERN = /^[一二三四五六七八九十百]+(の[一二三四五六七八九十百]+)*$/;
   const ITEM_TITLE_ARABIC_PATTERN = /^\([0-9]+\)/;
 

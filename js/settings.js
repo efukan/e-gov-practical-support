@@ -99,13 +99,15 @@ window.egovExt = window.egovExt || {};
   /**
    * 設定を chrome.storage.sync へ保存する
    * @param {Object<string, boolean>} settings - 保存する設定オブジェクト
-   * @returns {Promise<void>}
+   * @returns {Promise<boolean>} 保存できたか（同期の書き込みの上限に当たったときなどは false）
    */
   ext.saveSettings = async function(settings) {
     try {
       await chrome.storage.sync.set({ [ext.SETTINGS_STORAGE_KEY]: settings });
+      return true;
     } catch (e) {
       console.error('egov-ext: 設定の保存に失敗しました:', e);
+      return false;
     }
   };
 
@@ -266,12 +268,41 @@ window.egovExt = window.egovExt || {};
       });
     }
 
-    // カラーピッカーのイベント登録
+    // カラーピッカーのイベント登録。
+    // ドラッグ中は input が続けて起きるので、そのたびに storage.sync へ保存すると同期の書き込みの上限
+    // （1分120回）を超え、最後の色が保存されず、お気に入り・同期のマーカーの保存まで失敗していた。
+    // input では見本の色と開いているタブの見た目だけを変え（タブへの知らせは間引く）、保存は選び終えた change で1回だけにする
     if (colorPicker) {
-      colorPicker.addEventListener('input', async (e) => {
-        const pickedColor = e.target.value;
-        settings.definitionColor = pickedColor;
+      const PICKER_BROADCAST_INTERVAL = 150;
+      let lastPickerBroadcast = 0;
+      let pickerBroadcastTimer = null;
+      const broadcastPicked = () => {
+        const wait = PICKER_BROADCAST_INTERVAL - (Date.now() - lastPickerBroadcast);
+        if (wait <= 0) {
+          lastPickerBroadcast = Date.now();
+          broadcast(settings);
+          return;
+        }
+        if (pickerBroadcastTimer === null) {
+          pickerBroadcastTimer = setTimeout(() => {
+            pickerBroadcastTimer = null;
+            lastPickerBroadcast = Date.now();
+            broadcast(settings);
+          }, wait);
+        }
+      };
+      colorPicker.addEventListener('input', (e) => {
+        settings.definitionColor = e.target.value;
         syncUI();
+        broadcastPicked();
+      });
+      colorPicker.addEventListener('change', async (e) => {
+        settings.definitionColor = e.target.value;
+        syncUI();
+        if (pickerBroadcastTimer !== null) {
+          clearTimeout(pickerBroadcastTimer);
+          pickerBroadcastTimer = null;
+        }
         await ext.saveSettings(settings);
         await broadcast(settings);
       });

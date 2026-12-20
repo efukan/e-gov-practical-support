@@ -262,6 +262,55 @@ async function main() {
     assert.strictEqual(sentMessages[0].msg.settings.horizontal, false, '送信された設定の horizontal が false');
   });
 
+  // 2026-12-20 の一覧の不具合11: ドラッグ中の input のたびに storage.sync へ保存して、同期の書き込みの上限を使い切らない
+  await runAsyncTest('設定画面: カラーピッカーをドラッグしている間は保存せず、選び終えた change で1回だけ保存する', async () => {
+    const dom = new JSDOM(optionsHtml, { runScripts: 'dangerously' });
+    const window = dom.window;
+    const document = window.document;
+    const writes = [];
+    const sentMessages = [];
+    window.chrome = {
+      storage: {
+        sync: {
+          get: async (key) => ({ [key]: { global: true, definition: true } }),
+          set: async (obj) => { writes.push(JSON.parse(JSON.stringify(obj))); }
+        },
+        onChanged: { addListener: () => {} }
+      },
+      tabs: {
+        query: async () => [{ id: 1, url: 'https://laws.e-gov.go.jp/law/123' }],
+        sendMessage: async (tabId, msg) => { sentMessages.push(msg.settings.definitionColor); }
+      }
+    };
+    window.eval(settingsJs);
+    await window.egovExt.initSettingsUI({ allTabs: true });
+
+    const picker = document.getElementById('def-color-picker');
+    for (let i = 0; i < 60; i++) {
+      picker.value = '#0000' + (16 + i).toString(16).padStart(2, '0');
+      picker.dispatchEvent(new window.Event('input'));
+    }
+    await new Promise(r => setTimeout(r, 30));
+    assert.strictEqual(writes.length, 0, 'ドラッグ中（input）は保存しない');
+    assert(sentMessages.length >= 1 && sentMessages.length <= 2, `開いているタブへの知らせは間引く（${sentMessages.length} 回）`);
+    assert.strictEqual(document.getElementById('def-color-preview-sample').style.getPropertyValue('--egov-def-color'), picker.value, '見本の色はその場で変わる');
+
+    picker.dispatchEvent(new window.Event('change'));
+    await new Promise(r => setTimeout(r, 200));
+    assert.strictEqual(writes.length, 1, '選び終えたら1回だけ保存する');
+    assert.strictEqual(writes[0].egovSettings.definitionColor, picker.value, '最後に選んだ色を保存する');
+    assert.strictEqual(sentMessages[sentMessages.length - 1], picker.value, 'タブへは最後の色を知らせる');
+
+    window.chrome.storage.sync.set = async () => { throw new Error('MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded'); };
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      assert.strictEqual(await window.egovExt.saveSettings({ global: true }), false, '保存に失敗したら false を返す');
+    } finally {
+      console.error = originalError;
+    }
+  });
+
   await runAsyncTest('設定画面: 定義語ホバー辞書がオフのあいだ、中の設定（色・背景色・親の法律）を薄くして操作できなくする', async () => {
     for (const [name, html] of [['options.html', optionsHtml], ['popup.html', popupHtml]]) {
       const dom = new JSDOM(html, { runScripts: 'dangerously' });

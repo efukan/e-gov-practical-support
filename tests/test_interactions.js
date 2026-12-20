@@ -3052,6 +3052,9 @@ async function check(name, fn) {
     await ext.enableCitations();
     if (resolveDelayedInyo) resolveDelayedInyo();
     await p2;
+    // 遷移先の取得は、ページの書き換えから先に呼ばれた enableCitations が持っている（上の await した呼び出しは
+    // 取得中の条文を見て先に戻る）ので、その返事でボタンが入るまで1回だけ待つ
+    await new Promise(r => setTimeout(r, 0));
 
     const btnText = window.document.querySelector('.egov-ext-citation-btn')?.getAttribute('aria-label') || '';
     const btns = window.document.querySelectorAll('.egov-ext-citation-btn').length;
@@ -4121,6 +4124,100 @@ async function check(name, fn) {
     if (inyoCount !== 0) throw new Error('条文が無いのに被引用APIを呼びました');
     if (!ext.citationRevisionCache.get('415AC0000000057')) throw new Error('取得したリビジョン情報がキャッシュされていません');
     return 'リビジョン情報を先読みしてキャッシュ';
+  });
+
+  // 2026-12-20 の一覧の不具合8: e-Gov の返事が止まっても「読み込み中」のまま残らず、取得中の印に相乗りし続けない。
+  // 時間切れでも自分からは取り直さず、本文が描き足されるたびに問い合わせ直さない（問い合わせを増やさない）
+  await check('被引用・プレビュー: 返事が止まったら時間切れにし、XML へは行かず、乗せ直したときだけ取り直す', async () => {
+    const { window, ext } = await createTestEnv('<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody"></div></div></body></html>');
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    ext.CITATION_FETCH_TIMEOUT_MS = 40;
+    let textCalls = 0;
+    let xmlCalls = 0;
+    window.fetch = (url) => {
+      if (url.includes('SelectInyoLawTextData')) { textCalls++; return new Promise(() => {}); }
+      if (url.includes('law_file/xml')) { xmlCalls++; return new Promise(() => {}); }
+      return Promise.resolve({ ok: false });
+    };
+    global.fetch = window.fetch;
+
+    const started = Date.now();
+    let err = null;
+    try {
+      await Promise.race([
+        ext.getOrFetchArticlePreview('999AC0000000010', 'Mp-At_1', '', '止まる法', '第一条', ''),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('返事が止まったまま戻りません')), 2000))
+      ]);
+    } catch (e) {
+      err = e;
+    }
+    if (!err || err.name !== 'TimeoutError') throw new Error(`時間切れになっていません: ${err && err.message}`);
+    if (Date.now() - started > 1000) throw new Error('時間切れまでが長すぎます');
+    if (!/時間内/.test(err.message)) throw new Error(`時間切れの知らせになっていません: ${err.message}`);
+    if (xmlCalls !== 0) throw new Error('時間切れなのに大きな XML を取りに行きました');
+    if (textCalls !== 1) throw new Error(`問い合わせが ${textCalls} 回（期待 1 回）`);
+
+    // 取得中の印は外れているので、乗せ直せば取り直す（自分からは取り直さない）
+    await new Promise(r => setTimeout(r, 60));
+    if (textCalls !== 1) throw new Error('時間切れの後に自分から取り直しました');
+    await ext.getOrFetchArticlePreview('999AC0000000010', 'Mp-At_1', '', '止まる法', '第一条', '').catch(() => {});
+    if (textCalls !== 2) throw new Error(`乗せ直しても取り直していません（${textCalls} 回）`);
+    return `時間切れ ${Date.now() - started}ms、XML 0 回、乗せ直しで取り直し`;
+  });
+
+  await check('被引用: 取得に失敗した条文と、版の一覧が空の法令は、しばらく問い合わせ直さない', async () => {
+    const html = '<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">'
+      + '<div class="_div_Article" id="Mp-At_1"><div class="_div_ArticleTitle"><span>第一条</span></div></div>'
+      + '<div class="_div_Article" id="Mp-At_2"><div class="_div_ArticleTitle"><span>第二条</span></div></div>'
+      + '</div></div></body></html>';
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    ext.disableCitations();
+    ext.citationRevisionCache.clear();
+    ext.CITATION_FETCH_TIMEOUT_MS = 30;
+    let revCalls = 0;
+    let inyoCalls = 0;
+    window.fetch = (url) => {
+      if (url.includes('SelectLawRevisionData')) {
+        revCalls++;
+        return Promise.resolve({ ok: true, json: async () => ({ result: { revision_list: [{ law_data_id: 'x_01', subRevision: '0', IsCurrentEnforcement: true }] } }) });
+      }
+      if (url.includes('SelectInyoLawData')) { inyoCalls++; return new Promise(() => {}); } // 返事が止まる
+      return Promise.resolve({ ok: false });
+    };
+    global.fetch = window.fetch;
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    const withGuard = (p) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('返事が止まったまま戻りません')), 2000))]);
+    try {
+      await withGuard(ext.enableCitations());
+      // 本文が描き足されるたびに呼ばれる（content.js）
+      for (let i = 0; i < 3; i++) await ext.enableCitations();
+      if (inyoCalls !== 1) throw new Error(`失敗した条文を ${inyoCalls} 回問い合わせました（期待 1 回）`);
+      // 待つ時間が過ぎたら取り直す
+      ext.CITATION_FAILURE_RETRY_MS = 0;
+      await ext.enableCitations();
+      if (inyoCalls !== 2) throw new Error(`待つ時間が過ぎても取り直していません（${inyoCalls} 回）`);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    // 版の一覧が空の法令
+    ext.CITATION_FAILURE_RETRY_MS = 120000;
+    revCalls = 0;
+    window.fetch = (url) => {
+      if (url.includes('SelectLawRevisionData')) {
+        revCalls++;
+        return Promise.resolve({ ok: true, json: async () => ({ result: { revision_list: [] } }) });
+      }
+      return Promise.resolve({ ok: false });
+    };
+    global.fetch = window.fetch;
+    window.history.pushState({}, '', '/law/999AC0000000011');
+    for (let i = 0; i < 4; i++) await ext.enableCitations();
+    if (revCalls !== 1) throw new Error(`版の一覧が空の法令に ${revCalls} 回問い合わせました（期待 1 回）`);
+    return '失敗した条文・空の版の一覧は1回だけ';
   });
 
   // ==========================================

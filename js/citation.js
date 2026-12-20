@@ -52,6 +52,71 @@ window.egovExt = window.egovExt || {};
   ext.citationXmlCache = new Map();
 
   /**
+   * e-Gov への問い合わせの時間切れ（ms）。返事が止まると「読み込み中」のまま残り、取得中の印にも後のホバーが
+   * 相乗りし続けて、ページを読み直すまで取り直せなかった。時間切れでも自分からは取り直さない（取り直すのは、
+   * プレビューならマウスを乗せ直したとき、被引用の一覧なら FAILURE_RETRY_MS が過ぎた後に本文が描き足されたとき）。
+   * テストで短くできるよう ext に置く
+   */
+  ext.CITATION_FETCH_TIMEOUT_MS = 15000;
+  /** 法令全体の XML（数 MB〜十数 MB）を取るときの時間切れ（ms） */
+  ext.CITATION_XML_FETCH_TIMEOUT_MS = 45000;
+  /**
+   * 版の一覧・被引用データの取得に失敗したとき、取り直さずに待つ時間（ms）。本文が描き足されるたびに
+   * enableCitations が呼ばれるので、覚えておかないと失敗している間は問い合わせ直し続ける
+   */
+  ext.CITATION_FAILURE_RETRY_MS = 120000;
+
+  /**
+   * fetch に時間切れを付けて呼び、返事の本文まで読む。時間切れのときは name が 'TimeoutError' のエラーを投げる
+   * （fetch を止められない環境でも、待つのはここで打ち切る）
+   * @param {string} url
+   * @param {Object} options - fetch の options
+   * @param {number} timeoutMs
+   * @param {(res: Response) => Promise<*>} readBody - res.ok のときだけ呼ぶ
+   * @returns {Promise<{res: Response, body: *}>}
+   */
+  function fetchWithTimeout(url, options, timeoutMs, readBody) {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer = null;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error('e-Gov からの返事が時間内に来ませんでした。もう一度マウスを乗せると取り直します');
+        err.name = 'TimeoutError';
+        reject(err);
+        if (controller) controller.abort();
+      }, timeoutMs);
+    });
+    const work = (async () => {
+      const res = await fetch(url, controller ? Object.assign({}, options, { signal: controller.signal }) : options);
+      const body = res.ok && readBody ? await readBody(res) : null;
+      return { res, body };
+    })();
+    work.catch(() => {}); // 時間切れの後に止めた分の失敗は拾わない
+    return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /** @param {*} e @returns {boolean} 時間切れのエラーか */
+  function isTimeoutError(e) {
+    return !!e && e.name === 'TimeoutError';
+  }
+
+  /**
+   * 取得に失敗した時刻（キー: 版の一覧は `rev:${lawId}`、被引用データは `inyo:${lawId}:${ObjectId}`）。
+   * 法令を替えたり機能をオフにしたりしても消さない（時間で切れる）
+   * @type {Map<string, number>}
+   */
+  const failedAt = new Map();
+
+  /** @param {string} key @returns {boolean} 失敗してから間もないので取り直さないか */
+  function recentlyFailed(key) {
+    const t = failedAt.get(key);
+    if (t === undefined) return false;
+    if (Date.now() - t < ext.CITATION_FAILURE_RETRY_MS) return true;
+    failedAt.delete(key);
+    return false;
+  }
+
+  /**
    * 現在表示中の法令ID (URLから取得)
    * @type {string|null}
    */
@@ -156,7 +221,8 @@ window.egovExt = window.egovExt || {};
       const objectIds = collectArticleObjectIds();
       if (objectIds.length === 0) return;
 
-      const unfetchedIds = objectIds.filter(id => !fetchedObjectIds.has(id) && !pendingObjectIds.has(id));
+      const unfetchedIds = objectIds.filter(id => !fetchedObjectIds.has(id) && !pendingObjectIds.has(id)
+        && !recentlyFailed(`inyo:${lawId}:${id}`));
       if (unfetchedIds.length === 0) {
         if (!(options && options.prefetchOnly) && ext.citationMap.size > 0) {
           insertCitationButtons();
@@ -274,21 +340,23 @@ window.egovExt = window.egovExt || {};
     if (cached) return Promise.resolve(cached);
     const inFlight = revisionInFlight.get(lawId);
     if (inFlight) return inFlight;
+    // 失敗した（版の一覧が空だった）ばかりなら問い合わせ直さない
+    if (recentlyFailed('rev:' + lawId)) return Promise.resolve(null);
 
     const p = (async () => {
-      const revRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectLawRevisionData.json', {
+      const { res: revRes, body: revData } = await fetchWithTimeout('https://laws.e-gov.go.jp/internal-api/SelectLawRevisionData.json', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json, text/plain, */*'
         },
         body: JSON.stringify({ law_id: lawId })
-      });
+      }, ext.CITATION_FETCH_TIMEOUT_MS, r => r.json());
       if (!revRes.ok) throw new Error(`SelectLawRevisionData failed with status ${revRes.status}`);
-      const revData = await revRes.json();
 
       const revisionList = revData && revData.result && (revData.result.revision_list || revData.result.Amendment_History);
       if (!revisionList || revisionList.length === 0) {
+        failedAt.set('rev:' + lawId, Date.now());
         return null;
       }
 
@@ -302,8 +370,11 @@ window.egovExt = window.egovExt || {};
       return revInfo;
     })();
     revisionInFlight.set(lawId, p);
-    // 失敗したら次の呼び出しで取り直せるよう、取得中の印は終わったら外す（成功分はキャッシュに残る）
-    p.then(() => revisionInFlight.delete(lawId), () => revisionInFlight.delete(lawId));
+    // 取得中の印は終わったら外す（成功分はキャッシュに残り、失敗は CITATION_FAILURE_RETRY_MS の間だけ覚える）
+    p.then(() => revisionInFlight.delete(lawId), () => {
+      revisionInFlight.delete(lawId);
+      failedAt.set('rev:' + lawId, Date.now());
+    });
     return p;
   }
 
@@ -340,7 +411,7 @@ window.egovExt = window.egovExt || {};
     const fetchBatch = async (batchIds) => {
       try {
         // API 2: 被引用データの取得
-        const inyoRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectInyoLawData.json', {
+        const { res: inyoRes, body: inyoData } = await fetchWithTimeout('https://laws.e-gov.go.jp/internal-api/SelectInyoLawData.json', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -352,15 +423,19 @@ window.egovExt = window.egovExt || {};
             occasion: occasion,
             selTextList: batchIds
           })
-        });
+        }, ext.CITATION_FETCH_TIMEOUT_MS, r => r.json());
         if (!inyoRes.ok) throw new Error(`SelectInyoLawData failed with status ${inyoRes.status}`);
-        const inyoData = await inyoRes.json();
 
         if (inyoData && inyoData.result && inyoData.result.success) {
           onBatch(batchIds, inyoData.result.inyo_data || []);
+        } else {
+          throw new Error('SelectInyoLawData returned no data');
         }
       } catch (e) {
-        console.error("egov-ext: Failed to fetch inyo data:", e);
+        // 失敗した条文は、しばらく問い合わせ直さない（本文が描き足されるたびに取り直さない）
+        const now = Date.now();
+        batchIds.forEach(id => failedAt.set(`inyo:${lawId}:${id}`, now));
+        (isTimeoutError(e) ? console.warn : console.error)("egov-ext: Failed to fetch inyo data:", e);
       }
     };
 
@@ -808,11 +883,10 @@ window.egovExt = window.egovExt || {};
       : `https://laws.e-gov.go.jp/api/2/law_file/xml/${encodeURIComponent(lawId)}`;
 
     try {
-      const res = await fetch(url, {
+      const { res, body: xmlText } = await fetchWithTimeout(url, {
         headers: { 'Accept': 'application/xml, text/xml, */*' }
-      });
+      }, ext.CITATION_XML_FETCH_TIMEOUT_MS, r => r.text());
       if (!res.ok) return null;
-      const xmlText = await res.text();
       const parser = new (window.DOMParser || DOMParser)();
       const doc = parser.parseFromString(xmlText, 'text/xml');
       if (doc.querySelector('parsererror')) {
@@ -821,6 +895,8 @@ window.egovExt = window.egovExt || {};
       ext.citationXmlCache.set(cacheKey, doc);
       return doc;
     } catch (e) {
+      // 時間切れは呼び出し元へ伝え、「取得できませんでした」でなく時間切れと出す
+      if (isTimeoutError(e)) throw e;
       console.warn('egov-ext: Failed to fetch law XML:', e);
       return null;
     }
@@ -1069,7 +1145,7 @@ window.egovExt = window.egovExt || {};
 
     // 1. 軽量な SelectInyoLawTextData.json を試行
     try {
-      const textRes = await fetch('https://laws.e-gov.go.jp/internal-api/SelectInyoLawTextData.json', {
+      const { res: textRes, body: data } = await fetchWithTimeout('https://laws.e-gov.go.jp/internal-api/SelectInyoLawTextData.json', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1081,10 +1157,9 @@ window.egovExt = window.egovExt || {};
           enforcement_date: enforcementDate || occasion,
           objectID: objectId
         })
-      });
+      }, ext.CITATION_FETCH_TIMEOUT_MS, r => r.json());
 
       if (textRes.ok) {
-        const data = await textRes.json();
         if (data && data.result && data.result.success && data.result.inyo_text_data) {
           const inyoTextData = data.result.inyo_text_data;
           if (inyoTextData.isHTML) {
@@ -1105,6 +1180,8 @@ window.egovExt = window.egovExt || {};
         }
       }
     } catch (e) {
+      // 時間切れのときは e-Gov の返事が止まっているので、大きな XML を取りに行かずに時間切れと出す
+      if (isTimeoutError(e)) throw e;
       // 内部APIの失敗・JSONエラー時は XML フォールバックへ
     }
 
@@ -1115,6 +1192,7 @@ window.egovExt = window.egovExt || {};
         return xmlPreviewDOM;
       }
     } catch (e) {
+      if (isTimeoutError(e)) throw e;
       console.warn('egov-ext: XML fallback failed:', e);
     }
 

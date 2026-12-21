@@ -372,6 +372,11 @@ window.egovExt = window.egovExt || {};
     return '';
   }
 
+  /** 表示中の版の日付（YYYY/MM/DD。js/citation.js）。現行版なら '' */
+  function viewedAsOf() {
+    return ext.citationAsOfDate ? ext.citationAsOfDate() : '';
+  }
+
   /**
    * 他法令リンクのプレビューを非同期取得し、ツールチップを更新する
    * @param {HTMLAnchorElement} link
@@ -396,7 +401,8 @@ window.egovExt = window.egovExt || {};
       if (!ext.getOrFetchArticlePreview) {
         throw new Error('プレビュー取得機能が初期化されていません');
       }
-      const previewDOM = await ext.getOrFetchArticlePreview(lawId, objectId, '', lawName, path, '');
+      // 過去・未施行の版を見ているときは、他の法令もその時点の条文で出す（現行版なら ''）
+      const previewDOM = await ext.getOrFetchArticlePreview(lawId, objectId, '', lawName, path, viewedAsOf());
       if (!previewDOM) throw new Error('条文データを取得できませんでした');
 
       // 横書き設定が有効ならプレビュー内も横書き変換を適用（元キャッシュを汚染しないようクローンは下の処理で維持）
@@ -497,7 +503,7 @@ window.egovExt = window.egovExt || {};
         const objectId = targetId || 'Mp';
         const { lawName, path } = parseLawLinkText(a, targetLawId, objectId);
         const cacheKey = ext.buildArticlePreviewCacheKey
-          ? ext.buildArticlePreviewCacheKey(targetLawId, objectId, path, '')
+          ? ext.buildArticlePreviewCacheKey(targetLawId, objectId, path, viewedAsOf())
           : (objectId === 'Mp' && path ? `${targetLawId}:${objectId}:${path}` : `${targetLawId}:${objectId}`);
 
         // すでにキャッシュが存在する場合は即座に表示

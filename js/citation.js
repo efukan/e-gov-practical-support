@@ -34,8 +34,9 @@ window.egovExt = window.egovExt || {};
   ext.citationPreviewTooltip = null;
 
   /**
-   * 他法令リビジョン情報のキャッシュ用Map (キー: lawId, 値: { lawDataId, subRevision })
-   * @type {Map<string, Object>}
+   * 法令の版の一覧のキャッシュ用Map (キー: lawId, 値: SelectLawRevisionData の版の配列)。
+   * どの版を使うかは表示中の URL から選ぶので、版を切り替えても問い合わせ直さない
+   * @type {Map<string, Array<Object>>}
    */
   ext.citationRevisionCache = new Map();
 
@@ -134,6 +135,12 @@ window.egovExt = window.egovExt || {};
   let currentLawId = null;
 
   /**
+   * 現在表示中の版の印（versionKey()。現行版なら ''）。版が替わったら被引用の控えを取り直す
+   * @type {string}
+   */
+  let currentVersionKey = '';
+
+  /**
    * 被引用機能の無効化・法令切替を識別する世代トークン
    * （古い非同期フェッチ/プリフェッチがキャッシュや状態を汚染するのを防止）
    * @type {number}
@@ -213,27 +220,33 @@ window.egovExt = window.egovExt || {};
 
     setupCitationTooltip();
 
-    if (currentLawId !== lawId) {
+    const version = ext.citationViewedVersion();
+    const vKey = versionKey(version);
+    if (currentLawId !== lawId || currentVersionKey !== vKey) {
       citationGeneration++;
       currentLawId = lawId;
+      currentVersionKey = vKey;
+      // 前の版の被引用ボタンは、条番号のずれた改正があると別の条の一覧を指すので外す
+      removeCitationButtons();
       ext.citationMap.clear();
       fetchedObjectIds.clear();
       pendingObjectIds.clear();
     }
 
     const gen = citationGeneration;
-    const isStale = () => gen !== citationGeneration || currentLawId !== lawId || !ext.settings.global || !ext.settings.citation;
+    const isStale = () => gen !== citationGeneration || currentLawId !== lawId || currentVersionKey !== vKey
+      || !ext.settings.global || !ext.settings.citation;
 
     try {
       // 0. 本文がまだ描かれていなくても、リビジョン情報だけは先に取りに行く（応答が遅いため）
-      getRevisionInfo(lawId).catch(() => {});
+      getRevisionInfo(lawId, version).catch(() => {});
 
       // 1. DOMから全条文のObjectIdを収集し、未取得（かつ取得中でない）の条文IDのみを抽出する
       const objectIds = collectArticleObjectIds();
       if (objectIds.length === 0) return;
 
       const unfetchedIds = objectIds.filter(id => !fetchedObjectIds.has(id) && !pendingObjectIds.has(id)
-        && !recentlyFailed(`inyo:${lawId}:${id}`));
+        && !recentlyFailed(`inyo:${lawId}${vKey ? '@' + vKey : ''}:${id}`));
       if (unfetchedIds.length === 0) {
         if (!(options && options.prefetchOnly) && ext.citationMap.size > 0) {
           insertCitationButtons();
@@ -244,7 +257,7 @@ window.egovExt = window.egovExt || {};
       // 2. 内部APIを叩いて未取得条文のデータを取得する。条文が多ければ分けて並行に取り、取れた分からボタンを出す
       unfetchedIds.forEach(id => pendingObjectIds.add(id));
       try {
-        await fetchInyoData(lawId, unfetchedIds, (batchIds, inyoDataList) => {
+        await fetchInyoData(lawId, unfetchedIds, version, (batchIds, inyoDataList) => {
           if (isStale()) return;
           batchIds.forEach(id => fetchedObjectIds.add(id));
           // 3. キャッシュに登録する
@@ -320,7 +333,76 @@ window.egovExt = window.egovExt || {};
     pendingObjectIds.clear();
     activePreviewLink = null;
     currentLawId = null;
+    currentVersionKey = '';
   };
+
+  /**
+   * 被引用ボタンだけを外す（版が替わったとき。一覧のポップアップも閉じる）
+   */
+  function removeCitationButtons() {
+    if (ext.citationTooltip) ext.citationTooltip.hide(true);
+    if (ext.citationPreviewTooltip) ext.citationPreviewTooltip.hide(true);
+    if (!document.body || !ext.deepQuerySelectorAll) return;
+    const buttons = ext.deepQuerySelectorAll(document.body, '.egov-ext-citation-btn');
+    if (buttons.length === 0) return;
+    const wasObserving = ext.globalDOMObserver !== null && ext.globalDOMObserver !== undefined;
+    if (wasObserving) ext.globalDOMObserver.disconnect();
+    try {
+      buttons.forEach(btn => btn.remove());
+    } finally {
+      if (wasObserving && ext.reconnectDOMObserver) ext.reconnectDOMObserver();
+    }
+  }
+
+  /**
+   * いま表示している版（e-Gov の URL が /law/法令ID/20260527_508AC0000000023 の形のとき）
+   * @param {string} [pathname] - 省略時は location.pathname
+   * @returns {{date: string, amendmentId: string}|null} date は YYYY-MM-DD。現行版（日付の無い URL）なら null
+   */
+  ext.citationViewedVersion = function(pathname) {
+    const p = pathname === undefined ? (window.location.pathname || '') : pathname;
+    const m = p.match(/\/law\/[0-9A-Za-z]+\/(\d{4})(\d{2})(\d{2})(?:_([0-9A-Za-z]+))?(?:[/?#]|$)/);
+    return m ? { date: `${m[1]}-${m[2]}-${m[3]}`, amendmentId: m[4] || '' } : null;
+  };
+
+  /**
+   * 表示中の版の日付（YYYY/MM/DD。他の法令の条文のプレビューをこの時点で引く）。現行版なら ''
+   * @returns {string}
+   */
+  ext.citationAsOfDate = function() {
+    const v = ext.citationViewedVersion();
+    return v ? v.date.replace(/-/g, '/') : '';
+  };
+
+  function versionKey(version) {
+    return version ? `${version.date}_${version.amendmentId}` : '';
+  }
+
+  /**
+   * 版の一覧から、表示中の版を選ぶ。日付と改正法ID が合う版、無ければその日に施行されている版、
+   * それも無ければ（または現行版を見ているときは）今施行されている版
+   * @param {Array<Object>} revisionList - SelectLawRevisionData の Amendment_History
+   * @param {{date: string, amendmentId: string}|null} version
+   * @returns {Object|null}
+   */
+  function selectRevision(revisionList, version) {
+    if (!Array.isArray(revisionList) || revisionList.length === 0) return null;
+    const current = revisionList.find(r => r.IsCurrentEnforcement || r.isCurrentEnforcement) || revisionList[0];
+    if (!version || !version.date) return current;
+    const startOf = (r) => String(r.EnforcementDate || r.enforcement_date || r.ScheduledEnforcementDate || r.scheduled_enforcement_date || '').slice(0, 10).replace(/\//g, '-');
+    const endOf = (r) => String(r.EnforcementEndDate || r.enforcement_end_date || '').slice(0, 10).replace(/\//g, '-');
+    const amendOf = (r) => String(r.AmendmentId || r.amendment_id || '');
+    const d = version.date;
+    // 同じ改正法でも施行日の違う版が並ぶので、改正法ID と日付の両方で合わせる
+    const exact = revisionList.find(r => startOf(r) === d && (!version.amendmentId || amendOf(r) === version.amendmentId));
+    if (exact) return exact;
+    const inRange = revisionList.filter(r => {
+      const start = startOf(r);
+      const end = endOf(r);
+      return start && start <= d && (!end || d <= end);
+    });
+    return inRange.find(r => version.amendmentId && amendOf(r) === version.amendmentId) || inRange[0] || current;
+  }
 
   /**
    * 法令本文のDOMから、本則の各条文のObjectId（ID属性値）を収集する関数
@@ -342,11 +424,33 @@ window.egovExt = window.egovExt || {};
   }
 
   /**
-   * 法令のリビジョン情報（被引用データの問い合わせに使う）を返す。取得済みならキャッシュ、取得中なら同じ Promise を返す
+   * 法令のリビジョン情報（被引用データの問い合わせに使う）を返す。表示中の版を選ぶ
    * @param {string} lawId - 法令ID
-   * @returns {Promise<{lawDataId: string, subRevision: *}|null>}
+   * @param {{date: string, amendmentId: string}|null} [version] - 表示中の版（現行版なら null）
+   * @returns {Promise<{lawDataId: string, subRevision: *, occasion: string}|null>}
    */
-  function getRevisionInfo(lawId) {
+  async function getRevisionInfo(lawId, version) {
+    const revisionList = await getRevisionList(lawId);
+    const revision = selectRevision(revisionList, version || null);
+    if (!revision) return null;
+    // occasion は e-Gov の画面と同じく「いつの時点か」。過去・未施行の版を見ているときはその日付
+    const date = new Date();
+    const occasion = version && version.date
+      ? version.date.replace(/-/g, '/')
+      : `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+    return {
+      lawDataId: revision.law_data_id || revision.LawDataId,
+      subRevision: revision.subRevision || revision.SubRevision,
+      occasion
+    };
+  }
+
+  /**
+   * 法令の版の一覧を返す。取得済みならキャッシュ、取得中なら同じ Promise を返す（版を切り替えても問い合わせ直さない）
+   * @param {string} lawId - 法令ID
+   * @returns {Promise<Array<Object>|null>}
+   */
+  function getRevisionList(lawId) {
     const cached = ext.citationRevisionCache.get(lawId);
     if (cached) return Promise.resolve(cached);
     const inFlight = revisionInFlight.get(lawId);
@@ -371,14 +475,8 @@ window.egovExt = window.egovExt || {};
         return null;
       }
 
-      // 現在施行されているリビジョンを取得 (無ければ最初の要素を使用)
-      const currentRevision = revisionList.find(r => r.IsCurrentEnforcement || r.isCurrentEnforcement) || revisionList[0];
-      const revInfo = {
-        lawDataId: currentRevision.law_data_id || currentRevision.LawDataId,
-        subRevision: currentRevision.subRevision || currentRevision.SubRevision
-      };
-      ext.citationRevisionCache.set(lawId, revInfo);
-      return revInfo;
+      ext.citationRevisionCache.set(lawId, revisionList);
+      return revisionList;
     })();
     revisionInFlight.set(lawId, p);
     // 取得中の印は終わったら外す（成功分はキャッシュに残り、失敗は CITATION_FAILURE_RETRY_MS の間だけ覚える）
@@ -395,24 +493,22 @@ window.egovExt = window.egovExt || {};
    * 取れた組から onBatch に渡す（文書の先頭側の組から順に問い合わせる）。
    * @param {string} lawId - 法令ID
    * @param {Array<string>} objectIds - 収集したObjectIdの配列
+   * @param {{date: string, amendmentId: string}|null} version - 表示中の版（現行版なら null）
    * @param {(batchIds: string[], inyoDataList: Array) => void} onBatch - 1組取れるたびに呼ばれる
    * @returns {Promise<void>}
    */
-  async function fetchInyoData(lawId, objectIds, onBatch) {
+  async function fetchInyoData(lawId, objectIds, version, onBatch) {
     let revInfo;
     try {
-      revInfo = await getRevisionInfo(lawId);
+      revInfo = await getRevisionInfo(lawId, version);
     } catch (e) {
       console.error("egov-ext: Failed to fetch inyo data:", e);
       return;
     }
     if (!revInfo) return;
 
-    const { lawDataId, subRevision } = revInfo;
-
-    // 日付の取得 (YYYY/MM/DD形式)
-    const date = new Date();
-    const occasion = `${date.getFullYear()}/${String(date.getMonth() + 1).padStart(2, '0')}/${String(date.getDate()).padStart(2, '0')}`;
+    const { lawDataId, subRevision, occasion } = revInfo;
+    const failKey = `inyo:${lawId}${version ? '@' + versionKey(version) : ''}`;
 
     const batches = [];
     for (let i = 0; i < objectIds.length; i += INYO_BATCH_SIZE) {
@@ -445,7 +541,7 @@ window.egovExt = window.egovExt || {};
       } catch (e) {
         // 失敗した条文は、しばらく問い合わせ直さない（本文が描き足されるたびに取り直さない）
         const now = Date.now();
-        batchIds.forEach(id => failedAt.set(`inyo:${lawId}:${id}`, now));
+        batchIds.forEach(id => failedAt.set(`${failKey}:${id}`, now));
         (isTimeoutError(e) ? console.warn : console.error)("egov-ext: Failed to fetch inyo data:", e);
       }
     };
@@ -2070,6 +2166,7 @@ window.egovExt = window.egovExt || {};
       findTargetArticleNodeInXml,
       xmlNodeToContent,
       fetchArticlePreviewFromXml,
+      selectRevision,
       get inFlightFetches() { return inFlightFetches; },
       get activePreviewLink() { return activePreviewLink; }
     };

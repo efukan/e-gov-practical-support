@@ -1226,6 +1226,60 @@ check('定義語の抽出とハイライト', async () => true);
     }
   });
 
+  // 2026-12-20 の一覧の不具合5: 過去・未施行の版を見ているときは、他の法令のプレビューもその時点の条文で出す
+  await check('過去の版を見ているときは、他法令リンクのプレビューをその日付で引き、現行版の控えと混ぜない', async () => {
+    const originalGlobalFetch = global.fetch;
+    const originalWindowFetch = window.fetch;
+    const origPath = window.location.pathname + window.location.search + window.location.hash;
+    const bodies = [];
+    const captureFetch = async (url, opts) => {
+      if (!String(url).includes('SelectInyoLawTextData')) return { ok: false, text: async () => '', json: async () => ({}) };
+      const body = JSON.parse((opts && opts.body) || '{}');
+      bodies.push(body);
+      const text = body.enforcement_date === '2020/04/01' ? '令和二年の版の本文です。' : '今の版の本文です。';
+      return { ok: true, text: async () => '', json: async () => ({ result: { success: true, inyo_text_data: { isHTML: false, LawTitle: '版テスト法',
+        InyoResult_array: [{ ObjectId: '#Mp-At_3', Type: 'Article', Content: { ArticleTitle: '第三条', Paragraph: [{ ParagraphNum: '', ParagraphSentence: { Sentence: [{ '#text': text }] } }] } }] } } }) };
+    };
+    global.fetch = captureFetch;
+    window.fetch = captureFetch;
+    try {
+      ext.settings.global = true;
+      ext.settings.popup = true;
+      ext.enablePopup();
+      ext.referenceTooltip.hide(true);
+      const link = document.createElement('a');
+      link.href = 'https://laws.e-gov.go.jp/law/999AC0000000006#Mp-At_3';
+      link.textContent = '版テスト法第三条';
+      document.body.appendChild(link);
+      const hoverText = async () => {
+        link.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+        await new Promise(r => setTimeout(r, 400));
+        const t = ext.referenceTooltip.el.textContent || '';
+        link.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+        ext.referenceTooltip.hide(true);
+        return t;
+      };
+
+      window.history.pushState({}, '', '/law/415AC0000000057/20200401_501AC0000000001');
+      const past = await hoverText();
+      if (bodies.length !== 1 || bodies[0].enforcement_date !== '2020/04/01') {
+        throw new Error(`過去の版の日付で引いていない: ${JSON.stringify(bodies.map(b => b.enforcement_date))}`);
+      }
+      if (!past.includes('令和二年の版の本文です')) throw new Error(`過去の版の条文が出ていない: ${past}`);
+
+      window.history.pushState({}, '', '/law/415AC0000000057');
+      const now = await hoverText();
+      if (bodies.length !== 2) throw new Error('現行版へ移っても、過去の版の控えを使い回した');
+      if (!now.includes('今の版の本文です')) throw new Error(`現行版で過去の版の条文が出た: ${now}`);
+      link.remove();
+      return '過去の版は 2020/04/01 で引き、現行版とは別に控える';
+    } finally {
+      window.history.pushState({}, '', origPath);
+      global.fetch = originalGlobalFetch;
+      window.fetch = originalWindowFetch;
+    }
+  });
+
   check('isSelfGeneratedElement が拡張機能の自作UIおよび子孫要素を確実に識別し再帰走査を防止する', () => {
     const { isSelfGeneratedElement } = ext._testContent;
 

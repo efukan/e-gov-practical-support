@@ -4165,6 +4165,75 @@ async function check(name, fn) {
     return `時間切れ ${Date.now() - started}ms、XML 0 回、乗せ直しで取り直し`;
   });
 
+  // 2026-12-20 の一覧の不具合5: 過去・未施行の版を見ているときは、被引用をその版で引く（今の版で引かない）。
+  // 版の一覧は法令ごとに1回だけ取り、版を切り替えても問い合わせ直さない
+  await check('被引用: 表示中の版（URL の日付と改正法）で引き、版を替えたらボタンを取り直す。版の一覧は1回だけ取る', async () => {
+    const html = '<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">'
+      + '<div class="_div_Article" id="Mp-At_1"><div class="_div_ArticleTitle"><span>第一条</span></div></div>'
+      + '</div></div></body></html>';
+    const { window, ext } = await createTestEnv(html, { url: 'https://laws.e-gov.go.jp/law/325AC0000000201/20260527_508AC0000000023' });
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    ext.disableCitations();
+    ext.citationRevisionCache.clear();
+    // 2026-12-21 に取った建築基準法の版の一覧の形（同じ改正法が施行日違いで並び、未施行の版は EnforcementDate が null）
+    const rev = (id, amend, start, end, scheduled, current) => ({ LawDataId: id, SubRevision: '1', EnforcementDate: scheduled ? null : start,
+      ScheduledEnforcementDate: scheduled ? start : null, EnforcementEndDate: end, AmendmentId: amend, IsCurrentEnforcement: !!current });
+    const list = [
+      rev(636650, '508AC0000000023', '2027-05-26', '2028-07-29', true),
+      rev(636817, '508AC0000000065', '2027-01-12', '2027-05-25'),
+      rev(636643, '508AC0000000023', '2026-11-24', '2027-01-11', false, true),
+      rev(636626, '508AC0000000023', '2026-05-27', '2026-11-23'),
+      rev(626073, '507AC0000000035', '2025-12-01', '2026-03-31')
+    ];
+    const sel = ext._testCitation.selectRevision;
+    const picked = [
+      ['過去の版', sel(list, { date: '2026-05-27', amendmentId: '508AC0000000023' }), 636626],
+      ['未施行の版', sel(list, { date: '2027-05-26', amendmentId: '508AC0000000023' }), 636650],
+      ['現行版', sel(list, null), 636643],
+      ['改正法の無い URL の日付', sel(list, { date: '2026-01-15', amendmentId: '' }), 626073],
+      ['一覧に無い日付', sel(list, { date: '1990-01-01', amendmentId: '' }), 636643]
+    ].filter(([, r, want]) => !r || r.LawDataId !== want);
+    if (picked.length) throw new Error('版の選び方: ' + picked.map(([n, r, w]) => `${n} ${r && r.LawDataId}（期待 ${w}）`).join(' / '));
+
+    let revCalls = 0;
+    const inyoBodies = [];
+    window.fetch = async (url, opts) => {
+      if (url.includes('SelectLawRevisionData')) {
+        revCalls++;
+        return { ok: true, json: async () => ({ result: { success: true, Amendment_History: list } }) };
+      }
+      if (url.includes('SelectInyoLawData')) {
+        const body = JSON.parse(opts.body);
+        inyoBodies.push(body);
+        return { ok: true, json: async () => ({ result: { success: true, inyo_data: [{ selText: 'Mp-At_1', inyo_list: [{ law_title: '版' + body.law_data_id + 'の引用元', law_id: '999AC0000000001', url: '/law/999AC0000000001#Mp-At_1' }] }] } }) };
+      }
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+
+    await ext.enableCitations();
+    if (inyoBodies.length !== 1) throw new Error(`被引用の問い合わせが ${inyoBodies.length} 回（期待 1 回）`);
+    if (inyoBodies[0].law_data_id !== 636626) throw new Error(`過去の版を見ているのに版 ${inyoBodies[0].law_data_id} で引いた（期待 636626）`);
+    if (inyoBodies[0].occasion !== '2026/05/27') throw new Error(`occasion が ${inyoBodies[0].occasion}（期待 2026/05/27）`);
+    if (ext.citationMap.get('Mp-At_1')[0].law_title !== '版636626の引用元') throw new Error('過去の版の被引用が控えられていない');
+
+    // 同じ法令の現行版へ移る（e-Gov の中の移動）。前の版のボタンと控えは捨てて現行版で引き直す
+    window.history.pushState({}, '', '/law/325AC0000000201');
+    await ext.enableCitations();
+    await new Promise(r => setTimeout(r, 50));
+    if (inyoBodies.length !== 2) throw new Error(`版を替えても被引用を引き直していない（${inyoBodies.length} 回）`);
+    if (inyoBodies[1].law_data_id !== 636643) throw new Error(`現行版で版 ${inyoBodies[1].law_data_id} を引いた（期待 636643）`);
+    if (ext.citationMap.get('Mp-At_1')[0].law_title !== '版636643の引用元') throw new Error('現行版の被引用に替わっていない');
+    const btns = window.document.querySelectorAll('.egov-ext-citation-btn').length;
+    if (btns !== 1) throw new Error(`引用ボタンが ${btns} 個（期待 1 個。前の版の分が残っていない）`);
+    if (revCalls !== 1) throw new Error(`版の一覧を ${revCalls} 回取った（期待 1 回）`);
+
+    // 同じ版のまま本文が描き足されても、問い合わせ直さない
+    await ext.enableCitations();
+    if (inyoBodies.length !== 2) throw new Error('同じ版なのに問い合わせ直した');
+    return `過去の版 636626・現行版 636643 で引き、版の一覧は ${revCalls} 回`;
+  });
+
   await check('被引用: 取得に失敗した条文と、版の一覧が空の法令は、しばらく問い合わせ直さない', async () => {
     const html = '<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">'
       + '<div class="_div_Article" id="Mp-At_1"><div class="_div_ArticleTitle"><span>第一条</span></div></div>'

@@ -658,7 +658,9 @@ window.egovExt = window.egovExt || {};
     if (isBoundaryAfter(cleanPath, titleText) || isBoundaryAfter(titleText, cleanPath)) {
       return true;
     }
-    if (altTitle && (isBoundaryAfter(cleanPath, altTitle) || isBoundaryAfter(titleText, altTitle))) {
+    // altTitle（path の条を漢数字にしたもの）と条名を比べる。path と altTitle どうしは比べない
+    // （比べると条名に関係なく成り立ち、最初の条を「第二条第二項」の条として返してしまう）
+    if (altTitle && (isBoundaryAfter(altTitle, titleText) || isBoundaryAfter(titleText, altTitle))) {
       return true;
     }
     return false;
@@ -949,47 +951,127 @@ window.egovExt = window.egovExt || {};
     }
   }
 
+  /** 附則を指す ObjectId（"Sp"、"Sp-At_1"、"508AC0000000023-Sp-At_5"）。[1] は法令ID、[2] は附則の中の位置 */
+  const SUPPL_OBJECT_ID_RE = /^(?:([0-9A-Za-z]+)-)?Sp(?:[-_](.+))?$/;
+
+  const ERA_CODES = { '明治': 1, '大正': 2, '昭和': 3, '平成': 4, '令和': 5 };
+  const POSITIONAL_KANJI_DIGITS = { '〇': 0, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9 };
+
+  /**
+   * 漢数字（「二十五」のような十・百の書き方と、XML の AmendLawNum の「二五」「一九五」のような位取りの書き方の両方）・
+   * 算用数字・「元」を数にする
+   * @param {string} text
+   * @returns {number} 読めなければ NaN
+   */
+  function lawNumberValue(text) {
+    const t = String(text || '').replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+    if (t === '元') return 1;
+    if (/^[0-9]+$/.test(t)) return parseInt(t, 10);
+    if (/[十百千]/.test(t)) return ext.kanjiToArabic ? Number(ext.kanjiToArabic(t)) : NaN;
+    if (!/^[〇一二三四五六七八九]+$/.test(t)) return NaN;
+    return Number(Array.from(t).map(ch => POSITIONAL_KANJI_DIGITS[ch]).join(''));
+  }
+
+  /**
+   * 法律・政令の法令ID（"508AC0000000023" は令和8年法律第23号）を、法令番号と比べる形にする
+   * @param {string} lawId
+   * @returns {string|null} 「元号:年:種別:番号」。法律（AC）・政令（CO）以外は null
+   */
+  function lawNumKeyFromId(lawId) {
+    const m = /^([1-5])([0-9]{2})(AC|CO)[0-9]([0-9]{9})$/.exec(lawId || '');
+    return m ? `${m[1]}:${parseInt(m[2], 10)}:${m[3]}:${parseInt(m[4], 10)}` : null;
+  }
+
+  /**
+   * 法令番号（「令和八年五月二七日法律第二三号」「昭和二十五年法律第二百一号」）を、lawNumKeyFromId と同じ形にする
+   * @param {string} text
+   * @returns {string|null}
+   */
+  function lawNumKeyFromText(text) {
+    const m = /^(明治|大正|昭和|平成|令和)([^年]+)年(?:[^月]+月[^日]+日)?(法律|政令)第([^号]+)号/.exec(String(text || '').replace(/\s+/g, ''));
+    if (!m) return null;
+    const year = lawNumberValue(m[2]);
+    const num = lawNumberValue(m[4]);
+    if (!Number.isFinite(year) || !Number.isFinite(num)) return null;
+    return `${ERA_CODES[m[1]]}:${year}:${m[3] === '法律' ? 'AC' : 'CO'}:${num}`;
+  }
+
+  /**
+   * 法令 XML から、ObjectId の附則の部分が指す <SupplProvision> を探す
+   * @param {Document} xmlDoc
+   * @param {string} supplLawId - ObjectId の附則の前の法令ID（無ければ ''）
+   * @param {string} ownLawId - この XML の法令ID（分かれば）
+   * @returns {Element|null} 特定できなければ null
+   */
+  function findSupplProvisionInXml(xmlDoc, supplLawId, ownLawId) {
+    const supps = Array.from(xmlDoc.querySelectorAll('SupplProvision'));
+    const original = () => supps.find(sp => !sp.getAttribute('AmendLawNum')) || null;
+    // 法令ID が無い（"Sp-At_1"）か、自分の ID なら原始附則
+    if (!supplLawId || (ownLawId && supplLawId === ownLawId)) return original();
+    const key = lawNumKeyFromId(supplLawId);
+    if (!key) return null;
+    const amend = supps.find(sp => lawNumKeyFromText(sp.getAttribute('AmendLawNum')) === key);
+    if (amend) return amend;
+    // この法令自身の番号なら原始附則
+    const lawNumEl = xmlDoc.querySelector('LawNum');
+    if (lawNumEl && lawNumKeyFromText(lawNumEl.textContent) === key) return original();
+    return null;
+  }
+
   /**
    * 法令XMLドキュメントから目的の条文ノード（<Article> または単文法令の <Paragraph>）を特定する
    * @param {Document} xmlDoc
    * @param {string} objectId
    * @param {string} path
+   * @param {string} [lawId] - この XML の法令ID（原始附則と改正附則を見分けるのに使う）
    * @returns {Element|null}
    */
-  function findTargetArticleNodeInXml(xmlDoc, objectId, path) {
+  function findTargetArticleNodeInXml(xmlDoc, objectId, path, lawId) {
     if (!xmlDoc) return null;
+    const cleanId = (objectId || '').replace(/^#/, '');
+    // 附則を指すか（"Sp-At_1"、"<法令ID>-Sp-At_1"。法令ID は原始附則なら自分の、改正附則なら改正した法令の ID）
+    const spMatch = cleanId.match(SUPPL_OBJECT_ID_RE);
 
     // 1. objectId から条番号（Num属性）を抽出して照合
     // 項（-Pr_...）や号（-It_...）が付いていても確実に条番号のみを抽出
     // 例: "Mp-At_4-Pr_2" -> "4", "Mp-At_1_2" -> "1_2", "Mp-Ch_3-At_20" -> "20"
-    const atMatch = (objectId || '').match(/(?:^|[-_])At_([0-9]+(?:_[0-9]+)*)/);
+    const atMatch = cleanId.match(/(?:^|[-_])At_([0-9]+(?:_[0-9]+)*)/);
     if (atMatch) {
       const numAttr = atMatch[1];
-      const isSp = (objectId || '').includes('Sp');
 
-      // 附則か本則かでスコープを優先
-      if (isSp) {
-        const spArticle = xmlDoc.querySelector(`SupplProvision Article[Num="${numAttr}"]`);
-        if (spArticle) return spArticle;
-      } else {
-        const mpArticle = xmlDoc.querySelector(`MainProvision Article[Num="${numAttr}"]`);
-        if (mpArticle) return mpArticle;
+      // 附則の条は、どの附則か（原始附則か、どの改正法の附則か）を特定できたときだけ、その中から取る。
+      // 附則は改正のたびに足され、どれにも「第一条」があるので、最初に見つかった附則の同じ番号の条や、
+      // 本則の同じ番号の条を出すと、違う条を指した見出しのまま出てしまう
+      if (spMatch) {
+        const suppl = findSupplProvisionInXml(xmlDoc, spMatch[1] || '', lawId || '');
+        return suppl ? suppl.querySelector(`Article[Num="${numAttr}"]`) : null;
       }
 
-      const target = xmlDoc.querySelector(`Article[Num="${numAttr}"]`);
-      if (target) return target;
+      const mpArticle = xmlDoc.querySelector(`MainProvision Article[Num="${numAttr}"]`);
+      if (mpArticle) return mpArticle;
+
+      // 本則（Mp）とも附則とも書いていない ID のときだけ、どこの条でも探す
+      if (!/(?:^|[-_])Mp(?:[-_]|$)/.test(cleanId)) {
+        const target = xmlDoc.querySelector(`Article[Num="${numAttr}"]`);
+        if (target) return target;
+      }
     }
+    // 附則そのもの（"Sp"）や、附則の条を特定できないときは、本則の条で代わりにしない
+    if (spMatch) return null;
 
     // 2. path（例: "第四条", "第２条第２項", "第一条の二" など）から ArticleTitle のテキスト照合
+    // 照合するのは本則の条だけ（「附則第五条」を本則の第五条と取り違えない）
     const cleanPath = (path || '').trim();
-    if (cleanPath) {
+    if (cleanPath && !/^附\s*則/.test(cleanPath)) {
       const pathAtMatch = cleanPath.match(/第([0-9０-９一二三四五六七八九十百千万〇]+)[条條]((?:の[0-9０-９一二三四五六七八九十百千万〇]+)*)/);
       const kanjiTitle = pathAtMatch && ext.arabicToKanji
         ? '第' + ext.arabicToKanji(pathAtMatch[1]) + '条' + (pathAtMatch[2] ? pathAtMatch[2].replace(/[0-9０-９]+/g, d => ext.arabicToKanji(d)) : '')
         : null;
       const extractedRawTitle = pathAtMatch ? pathAtMatch[0].replace(/條/, '条') : null;
 
-      const articles = xmlDoc.querySelectorAll('Article');
+      const articles = xmlDoc.querySelector('MainProvision')
+        ? xmlDoc.querySelectorAll('MainProvision Article')
+        : xmlDoc.querySelectorAll('Article');
       for (const allowBoundaryPrefix of [false, true]) {
         for (let i = 0; i < articles.length; i++) {
           const titleEl = articles[i].querySelector(':scope > ArticleTitle');
@@ -1169,7 +1251,7 @@ window.egovExt = window.egovExt || {};
     const xmlDoc = await fetchLawXmlDocument(lawId, enforcementDate);
     if (!xmlDoc) return null;
 
-    const targetNode = findTargetArticleNodeInXml(xmlDoc, objectId, path);
+    const targetNode = findTargetArticleNodeInXml(xmlDoc, objectId, path, lawId);
     if (!targetNode) return null;
 
     const content = xmlNodeToContent(targetNode);
@@ -1278,14 +1360,21 @@ window.egovExt = window.egovExt || {};
       if (target && target.Content) return target;
     }
 
-    // 3. 階層ObjectId（#Mp-Ch_3-At_20, #Sp-At_1 など）の後方一致（baseId も対象）
+    // 2b. 附則の中の条。e-Gov の返事（法令全体）では附則は「#<法令ID>-Sp」の1件ずつで、条はその中の Article にある。
+    // どの附則か（原始附則か、どの改正法の附則か）を特定し、その中から取る。見つからなければ本則の同じ番号の条では代えない
+    const spMatch = cleanId.match(SUPPL_OBJECT_ID_RE);
+    const spAtMatch = spMatch && baseId.match(/(?:^|[-_])At_([0-9]+(?:_[0-9]+)*)$/);
+    if (spMatch && spAtMatch) {
+      return findArticleInSupplEntry(inyoArray, spMatch[1] || '', baseId, spAtMatch[1]);
+    }
+
+    // 3. 階層ObjectId（#Mp-Ch_3-At_20, #Sp など）の後方一致（baseId も対象）
     const candidateIds = [cleanId, baseId].filter(Boolean);
     for (const cId of candidateIds) {
       target = inyoArray.find(x => {
         const xId = (x.ObjectId || '').replace(/^#/, '');
         return xId.endsWith('-' + cId) ||
-               (cId.startsWith('Mp-') && xId.endsWith(cId.slice(3))) ||
-               (cId.startsWith('Sp-') && xId.endsWith(cId.slice(3)));
+               (cId.startsWith('Mp-') && xId.endsWith('-' + cId.slice(3)));
       });
       if (target && target.Content) return target;
     }
@@ -1307,18 +1396,23 @@ window.egovExt = window.egovExt || {};
       });
       if (target && target.Content) return target;
 
-      // 本則/附則問わず atPart が一致する Article を探索
-      target = inyoArray.find(x => {
-        const xId = (x.ObjectId || '').replace(/^#/, '');
-        const xAtMatch = xId.match(/(?:^|[-_])(At_[0-9]+(?:_[0-9]+)*)/);
-        return xAtMatch && xAtMatch[1] === atPart && x.Content;
-      });
-      if (target && target.Content) return target;
+      // 本則/附則問わず atPart が一致する Article を探索（附則を指しているときは、本則の条で代えない）
+      if (!isSp) {
+        target = inyoArray.find(x => {
+          const xId = (x.ObjectId || '').replace(/^#/, '');
+          const xAtMatch = xId.match(/(?:^|[-_])(At_[0-9]+(?:_[0-9]+)*)/);
+          return xAtMatch && xAtMatch[1] === atPart && x.Content;
+        });
+        if (target && target.Content) return target;
+      }
     }
 
-    // 5. path による照合
+    // 附則を指しているのにここまでで見つからなければ、ほかの条では代えない
+    if (spMatch) return null;
+
+    // 5. path による照合（「附則第五条」を本則の第五条と取り違えないよう、附則の path では照合しない）
     const cleanPath = (path || '').trim();
-    if (cleanPath) {
+    if (cleanPath && !/^附\s*則/.test(cleanPath)) {
       // 5.1 ArticleTitle と完全一致（例: "第二十条" === "第二十条"）
       target = inyoArray.find(x => x.Content && x.Content.ArticleTitle && x.Content.ArticleTitle === cleanPath);
       if (target && target.Content) return target;
@@ -1356,19 +1450,45 @@ window.egovExt = window.egovExt || {};
       }
     }
 
-    // 6. 単文法令（条文番号がなく本則・項が直接書かれている法令）のフォールバック
-    target = inyoArray.find(x => x.Content && (x.Content.Paragraph || x.Content.ParagraphSentence));
-    if (target && target.Content) return target;
+    // 6. 単文法令（条文番号がなく本則・項が直接書かれている法令）のフォールバック。
+    // 条が1つも無い法令のときだけ（e-Gov の返事は法令全体なので、条のある法令でここへ来ると、目次や第一条など
+    // 指していない所を、指した条の見出しのまま出してしまう。見つからないときは「見つかりませんでした」と出す）
+    const hasArticle = inyoArray.some(x => (x.type || x.Type) === 'Article');
+    if (!hasArticle) {
+      target = inyoArray.find(x => {
+        const xId = (x.ObjectId || '').replace(/^#/, '');
+        return !SUPPL_OBJECT_ID_RE.test(xId) && x.Content && (x.Content.Paragraph || x.Content.ParagraphSentence);
+      });
+      if (target && target.Content) return target;
+    }
 
-    // 7. Article要素の優先フォールバック
-    target = inyoArray.find(x => {
-      const type = x.type || x.Type;
-      return type === 'Article' && x.Content;
-    });
-    if (target && target.Content) return target;
+    return null;
+  }
 
-    // 8. 最終フォールバック
-    return inyoArray[0] || null;
+  /**
+   * 附則の中の条を、e-Gov の返事（InyoResult_array）から取り出す
+   * @param {Array<Object>} inyoArray
+   * @param {string} supplLawId - ObjectId の附則の前の法令ID（"Sp-At_1" のように無ければ ''）
+   * @param {string} baseId - 項・号を除いた ObjectId（"508AC0000000023-Sp-At_5"）
+   * @param {string} atNum - 条の番号（"5"、"1_2"）
+   * @returns {Object|null} findTargetArticle と同じ形（{ObjectId, Type, Content}）
+   */
+  function findArticleInSupplEntry(inyoArray, supplLawId, baseId, atNum) {
+    const idOf = (x) => String((x && (x.ObjectId || x['-ObjectId'])) || '').replace(/^#/, '');
+    const entries = inyoArray.filter(x => x && x.Content && SUPPL_OBJECT_ID_RE.test(idOf(x)) && !SUPPL_OBJECT_ID_RE.exec(idOf(x))[2]);
+    let entry = null;
+    if (supplLawId) {
+      entry = entries.find(x => idOf(x) === `${supplLawId}-Sp`) || null;
+    } else {
+      // 法令ID の無い "Sp-At_1" は原始附則
+      entry = entries.find(x => (x.type || x.Type) === 'EnactSupplProvision' || x.Content['-Type'] === 'Enact')
+        || entries.find(x => idOf(x) === 'Sp') || null;
+    }
+    if (!entry) return null;
+    const articles = Array.isArray(entry.Content.Article) ? entry.Content.Article : (entry.Content.Article ? [entry.Content.Article] : []);
+    const article = articles.find(a => idOf(a) === baseId) || articles.find(a => String(a['-Num'] || '') === atNum);
+    if (!article) return null;
+    return { ObjectId: '#' + baseId, Type: 'Article', Content: Object.assign({}, article) };
   }
 
   /**

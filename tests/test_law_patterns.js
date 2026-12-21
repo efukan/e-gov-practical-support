@@ -418,6 +418,58 @@ async function check(name, fn) {
     return '本則と附則の条番号分離および附則条文の特定・プレビュー正常';
   });
 
+  // 2026-12-20 の一覧の不具合6: 改正附則の条を、原始附則や本則の同じ番号の条で代えない。見つからなければ別の条を出さない
+  await check('附則の照合: 改正附則の条はその改正法の附則から取り、特定できなければ別の条を出さない（e-Gov の返事・XML とも）', async () => {
+    const { ext } = createTestEnvironment('<!DOCTYPE html><html><body></body></html>', 'https://laws.e-gov.go.jp/law/325AC0000000201');
+    const art = (id, num, text) => ({ '-Num': num, '-ObjectId': '#' + id, ArticleTitle: `第${({ 1: '一', 5: '五' })[num]}条`, Paragraph: [{ ParagraphSentence: { Sentence: [{ '#text': text }] } }] });
+    // e-Gov の SelectInyoLawTextData は法令全体を返し、附則は「#<法令ID>-Sp」の1件ずつ（2026-12-21 に実物で確かめた形）
+    const arr = [
+      { ObjectId: '#TOC', Type: 'TOC', Content: {} },
+      { ObjectId: '#Mp-Ch_1-At_5', Type: 'Article', Content: art('Mp-Ch_1-At_5', '5', '本則第五条') },
+      { ObjectId: '#325AC0000000201-Sp', Type: 'EnactSupplProvision', Content: { '-Type': 'Enact', Paragraph: [{ ParagraphSentence: { Sentence: [{ '#text': '原始附則' }] } }] } },
+      { ObjectId: '#506AC0000000053-Sp', Type: 'AmendSupplProvision', Content: { '-Type': 'Amend', Article: [art('506AC0000000053-Sp-At_1', '1', '令和六年改正附則第一条'), art('506AC0000000053-Sp-At_5', '5', '令和六年改正附則第五条')] } },
+      { ObjectId: '#508AC0000000023-Sp', Type: 'AmendSupplProvision', Content: { '-Type': 'Amend', Article: [art('508AC0000000023-Sp-At_1', '1', '令和八年改正附則第一条'), art('508AC0000000023-Sp-At_5', '5', '令和八年改正附則第五条')] } }
+    ];
+    const body = (t) => t && JSON.stringify(t.Content).match(/"#text":"([^"]+)"/)[1];
+    const f = ext._testCitation.findTargetArticle;
+    const got = [
+      ['改正附則の条', body(f(arr, '508AC0000000023-Sp-At_5', '附則第五条')), '令和八年改正附則第五条'],
+      ['改正附則の条の項', body(f(arr, '508AC0000000023-Sp-At_5-Pr_1', '附則第五条第一項')), '令和八年改正附則第五条'],
+      ['別の改正附則の条', body(f(arr, '506AC0000000053-Sp-At_1', '附則第一条')), '令和六年改正附則第一条'],
+      ['無い附則の条', f(arr, '509AC0000000001-Sp-At_5', '附則第五条'), null],
+      ['附則に無い条番号', f(arr, '508AC0000000023-Sp-At_9', '附則第九条'), null],
+      ['どこにも無い本則の条', (f(arr, 'Mp-Ch_9-At_99', '第九十九条') || {}).ObjectId || null, null],
+      ['本則の条', body(f(arr, 'Mp-At_5', '第五条')), '本則第五条']
+    ];
+    // 項まで付いた path（ObjectId で決まらないとき）でも、先頭の条でなく指した条を取る
+    const arr2 = [
+      { ObjectId: '#Mp-At_1', Type: 'Article', Content: art('Mp-At_1', '1', '本則第一条') },
+      { ObjectId: '#Mp-At_5', Type: 'Article', Content: art('Mp-At_5', '5', '本則第五条') }
+    ];
+    got.push(['項まで付いた path', body(f(arr2, 'Mp', '第五条第一項')), '本則第五条']);
+    got.push(['算用数字の path', body(f(arr2, 'Mp', '第５条第１項')), '本則第五条']);
+    got.push(['無い条の path', (f(arr2, 'Mp', '第九十九条第一項') || {}).ObjectId || null, null]);
+    // XML（AmendLawNum は「令和八年五月二七日法律第二三号」のような位取りの漢数字）
+    const xml = new window.DOMParser().parseFromString('<Law><LawNum>昭和二十五年法律第二百一号</LawNum><LawBody><MainProvision>'
+      + '<Article Num="1"><ArticleTitle>第一条</ArticleTitle><ArticleCaption>本則一</ArticleCaption></Article>'
+      + '<Article Num="5"><ArticleTitle>第五条</ArticleTitle><ArticleCaption>本則五</ArticleCaption></Article></MainProvision>'
+      + '<SupplProvision><Paragraph Num="1"/></SupplProvision>'
+      + '<SupplProvision AmendLawNum="令和六年六月一九日法律第五三号"><Article Num="5"><ArticleTitle>第五条</ArticleTitle><ArticleCaption>令和六年</ArticleCaption></Article></SupplProvision>'
+      + '<SupplProvision AmendLawNum="令和八年五月二七日法律第二三号"><Article Num="5"><ArticleTitle>第五条</ArticleTitle><ArticleCaption>令和八年</ArticleCaption></Article></SupplProvision>'
+      + '</LawBody></Law>', 'text/xml');
+    const g = (id, path) => { const n = ext._testCitation.findTargetArticleNodeInXml(xml, id, path, '325AC0000000201'); return n ? ((n.querySelector('ArticleCaption') || {}).textContent || n.parentNode.tagName) : null; };
+    got.push(['XML 改正附則', g('508AC0000000023-Sp-At_5', '附則第五条'), '令和八年']);
+    got.push(['XML 別の改正附則', g('506AC0000000053-Sp-At_5', '附則第五条'), '令和六年']);
+    got.push(['XML 無い附則', g('509AC0000000001-Sp-At_5', '附則第五条'), null]);
+    got.push(['XML 附則の path で本則を取らない', g('', '附則第五条'), null]);
+    got.push(['XML 本則', g('Mp-At_5', '第五条'), '本則五']);
+    got.push(['XML 項まで付いた path', g('', '第５条第１項'), '本則五']);
+    got.push(['XML 無い条の path', g('', '第九十九条第一項'), null]);
+    const wrong = got.filter(([, a, b]) => a !== b);
+    if (wrong.length) throw new Error(wrong.map(([n, a, b]) => `${n}: ${a}（期待 ${b}）`).join(' / '));
+    return `${got.length} 例とも期待どおり`;
+  });
+
   // -------------------------------------------------------------
   // パターン 7: 極小規模法令 (元号法など、目次不在)
   // -------------------------------------------------------------

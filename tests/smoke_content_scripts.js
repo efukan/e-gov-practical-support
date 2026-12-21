@@ -367,6 +367,36 @@ check('定義語の抽出とハイライト', async () => true);
     return '第3項第1号だけ';
   });
 
+  // 2026-12-20 の一覧の不具合7: 枝番の号（第三号の二）を "3" と読んだり、並び順だけで合わせたりして、違う号に印を付けない
+  check('renderArticlePreview は、号の枝番まで読み、「一、二、二の二、三」の並びでも指した号だけに印を付ける', () => {
+    const items = (withNum) => [['1', '一'], ['2', '二'], ['2_2', '二の二'], ['3', '三']].map(([num, title]) => Object.assign(
+      withNum ? { '-Num': num } : {},
+      { ItemTitle: title, ItemSentence: { Sentence: [{ '#text': `号${title}の文` }] } }
+    ));
+    const marked = (content, path, objectId) => Array.from(
+      ext._testCitation.renderArticlePreview(content, [], '試験法', path, '', objectId).querySelectorAll('.egov-ext-preview-item--target')
+    ).map(e => e.textContent.match(/号(.+?)の文/)[1]);
+    const cases = [];
+    for (const withNum of [true, false]) {
+      const content = { ArticleTitle: '第五条', Paragraph: [{ ParagraphSentence: { Sentence: [{ '#text': '次の各号' }] }, Item: items(withNum) }] };
+      cases.push([`Num${withNum ? 'あり' : 'なし'}・第三号`, marked(content, '第五条第三号', 'Mp-At_5-Pr_1-It_3'), ['三']]);
+      cases.push([`Num${withNum ? 'あり' : 'なし'}・第二号の二`, marked(content, '第五条第二号の二', 'Mp-At_5-Pr_1-It_2_2'), ['二の二']]);
+      cases.push([`Num${withNum ? 'あり' : 'なし'}・path だけで第二号の二`, marked(content, '第五条第二号の二', ''), ['二の二']]);
+    }
+    // XML から作った中身（号の Num を持たせる）
+    const xml = new window.DOMParser().parseFromString(
+      '<Law><LawBody><LawTitle>試験法</LawTitle><MainProvision><Article Num="5"><ArticleTitle>第五条</ArticleTitle><Paragraph Num="1"><ParagraphNum/>'
+      + '<ParagraphSentence><Sentence>次の各号</Sentence></ParagraphSentence>'
+      + [['1', '一'], ['2', '二'], ['2_2', '二の二'], ['3', '三']].map(([num, title]) => `<Item Num="${num}"><ItemTitle>${title}</ItemTitle><ItemSentence><Sentence>号${title}の文</Sentence></ItemSentence></Item>`).join('')
+      + '</Paragraph></Article></MainProvision></LawBody></Law>', 'text/xml');
+    const fromXml = ext._testCitation.xmlNodeToContent(xml.querySelector('Article'));
+    cases.push(['XML・第三号', marked(fromXml, '第五条第三号', 'Mp-At_5-Pr_1-It_3'), ['三']]);
+    cases.push(['XML・第二号の二', marked(fromXml, '第五条第二号の二', 'Mp-At_5-Pr_1-It_2_2'), ['二の二']]);
+    const wrong = cases.filter(([, got, want]) => JSON.stringify(got) !== JSON.stringify(want));
+    if (wrong.length) throw new Error(wrong.map(([name, got, want]) => `${name}: ${JSON.stringify(got)}（期待 ${JSON.stringify(want)}）`).join(' / '));
+    return `${cases.length} 例とも指した号だけ`;
+  });
+
   check('activePreviewLink と inFlightFetches が正常に初期化されている', () => {
     if (ext._testCitation.activePreviewLink !== null) {
       throw new Error('activePreviewLink が初期化されていない');

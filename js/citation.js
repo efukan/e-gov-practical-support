@@ -1101,7 +1101,8 @@ window.egovExt = window.egovExt || {};
         const itemNodes = pNode.querySelectorAll(':scope > Item');
         if (itemNodes.length > 0) {
           pObj.Item = Array.from(itemNodes).map(itNode => {
-            const itObj = {};
+            // 号の番号（"3"、第三号の二は "3_2"）。無いとプレビューの印を並び順でしか合わせられない
+            const itObj = { '-Num': itNode.getAttribute('Num') || '' };
             const itTitle = itNode.querySelector(':scope > ItemTitle');
             if (itTitle) itObj.ItemTitle = itTitle.textContent.trim();
 
@@ -1591,6 +1592,23 @@ window.egovExt = window.egovExt || {};
   /**
    * 条文構造化JSONからプレビュー用DOM要素を生成
    */
+  /**
+   * 号の番号を、ObjectId と同じ形（"3"、第三号の二なら "3_2"）にそろえる。
+   * Num 属性（"3_2"）・号の見出し（"三の二"、"３"）・path の「三の二」を受ける
+   * @param {*} value
+   * @returns {string} 読めなければ ''
+   */
+  function itemNumKey(value) {
+    const raw = (value === undefined || value === null ? '' : String(value)).trim()
+      .replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0));
+    if (!raw) return '';
+    if (/^[0-9]+(?:_[0-9]+)*$/.test(raw)) return raw;
+    if (!/^[0-9〇一二三四五六七八九十百千]+(?:の[0-9〇一二三四五六七八九十百千]+)*$/.test(raw)) return '';
+    const parts = raw.split('の').map(part => (/^[0-9]+$/.test(part) ? String(parseInt(part, 10))
+      : (ext.kanjiToArabic ? String(ext.kanjiToArabic(part)) : '')));
+    return parts.every(part => /^[0-9]+$/.test(part)) ? parts.join('_') : '';
+  }
+
   function renderArticlePreview(content, terms, lawName, path, targetUrl, objectId) {
     const container = document.createElement('div');
     container.className = 'egov-ext-preview-container';
@@ -1668,7 +1686,8 @@ window.egovExt = window.egovExt || {};
       if (objectId) {
         const prM = objectId.match(/(?:^|[-_])Pr_([0-9]+)/);
         if (prM) targetPrNum = prM[1];
-        const itM = objectId.match(/(?:^|[-_])It_([0-9]+)/);
+        // 号は枝番まで読む（It_3_2 は第三号の二。"3" と読むと第三号にも印が付く）
+        const itM = objectId.match(/(?:^|[-_])It_([0-9]+(?:_[0-9]+)*)/);
         if (itM) targetItNum = itM[1];
       }
       if (!targetPrNum && path) {
@@ -1678,9 +1697,9 @@ window.egovExt = window.egovExt || {};
         }
       }
       if (!targetItNum && path) {
-        const pathItM = path.match(/第([0-9０-９一二三四五六七八九十]+)号/);
+        const pathItM = path.match(/第([0-9０-９一二三四五六七八九十百]+)号((?:の[0-9０-９一二三四五六七八九十百]+)*)/);
         if (pathItM) {
-          targetItNum = ext.kanjiToArabic ? String(ext.kanjiToArabic(pathItM[1])) : pathItM[1];
+          targetItNum = itemNumKey(pathItM[1] + (pathItM[2] || ''));
         }
       }
 
@@ -1752,10 +1771,12 @@ window.egovExt = window.egovExt || {};
             const itemDiv = document.createElement('div');
             itemDiv.className = 'egov-ext-preview-item';
 
-            const rawItNum = (it['-Num'] || '').toString().trim();
-            const normItNum = rawItNum.replace(/[０-９]/g, s => String.fromCharCode(s.charCodeAt(0) - 0xFEE0));
+            // 号の番号（Num 属性。無ければ号の見出し「三の二」から読む）。並び順で合わせるのは、どちらも無いときだけ
+            // （号が「一、二、二の二、三」と並ぶ条で第三号を指したとき、並びで4番目の「三」だけに付ける）
+            const normItNum = itemNumKey(it['-Num']) || itemNumKey(it.ItemTitle);
+            const itMatches = normItNum ? normItNum === targetItNum : targetItNum === String(itIdx + 1);
             // 号は、目的の項の中のものだけに印を付ける（項を指していれば、ほかの項の同じ番号の号には付けない）
-            if (targetItNum && (!targetPrNum || isTargetPr) && (normItNum === targetItNum || (targetItNum === String(itIdx + 1)))) {
+            if (targetItNum && (!targetPrNum || isTargetPr) && itMatches) {
               itemDiv.classList.add('egov-ext-preview-item--target');
             }
 

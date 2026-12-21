@@ -933,6 +933,57 @@ async function main() {
     assert(!document.querySelector('.egov-ext-note-flag'), 'オフにすると付箋が消える');
   });
 
+  // 2026-12-20 の一覧の不具合10: 改正で項・号の番号がずれたとき、項・号へのメモや短い語句のマーカーを、別の項・号に黙って付けない
+  runTest('マーカー・メモの照合: 項が挿入されて番号がずれたら、項・号へのメモと短い語句のマーカーを別の項に付けず「見つからない」にする', () => {
+    // 改正後の本文: 旧第2項（「前項の規定は、適用しない。」）の前に項が1つ挿入され、旧第2項は第3項になった
+    const html = `<!DOCTYPE html><html><body><div id="provisionview">
+      <div id="Mp-At_6-Pr_1" class="paragraph"><div class="istitle"><span class="paragraphtitle">第六条　</span>
+        <p class="sentence">市町村長は、第三条の届出を受理したときは、公示しなければならない。</p></div></div>
+      <div id="Mp-At_6-Pr_2" class="paragraph"><div class="istitle"><span class="paragraphtitle">２　</span>
+        <p class="sentence">市町村長は、前項の公示をしたときは、知事に報告する。</p></div></div>
+      <div id="Mp-At_6-Pr_3" class="paragraph"><div class="istitle"><span class="paragraphtitle">３　</span>
+        <p class="sentence">前項の規定は、適用しない。</p></div>
+        <div id="Mp-At_6-Pr_3-It_1" class="item"><span class="itemtitle">(1)</span><p class="sentence">第３条第１項の届出</p></div></div>
+    </div></body></html>`;
+    const dom = new JSDOM(html, { runScripts: 'dangerously', url: 'https://laws.e-gov.go.jp/law/325AC0000000201' });
+    const window = dom.window;
+    const document = window.document;
+    window.chrome = { storage: createStorageMock(), runtime: { onMessage: { addListener() {} } } };
+    window.eval(settingsJs);
+    window.eval(utilsJsForFavorites);
+    window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'backref.js'), 'utf8'));
+    window.eval(annotationStoreJs);
+    window.eval(fs.readFileSync(path.join(ROOT_DIR, 'js', 'annotations.js'), 'utf8'));
+    const ext = window.egovExt;
+    const t = ext._testAnnotations;
+
+    assert.strictEqual(t.provisionHead(document.getElementById('Mp-At_6-Pr_3')), '前項の規定は、適用しない。', '項の文の頭を覚える（項の番号は含めない）');
+    assert.strictEqual(t.provisionHead(document.getElementById('Mp-At_6-Pr_3-It_1')), '第３条第１項の届出', '号は号の文の頭（見出しの「(1)」は含めない）');
+
+    t.setState('325AC0000000201', [
+      // 改正前に第2項（「前項の規定は、適用しない。」）へ付けたメモ。いまの第2項は別の文
+      { id: 'moved', k: 'provision', p: 'Mp-At_6-Pr_2', l: '第6条第2項', q: '', b: '前項の規定は、適用しない。', c: 1, m: '旧第2項へのメモ' },
+      // 同じ文の項を指しているメモ（算用数字化の前の漢数字で覚えていても合う）
+      { id: 'same', k: 'provision', p: 'Mp-At_6-Pr_3-It_1', l: '第6条第3項第1号', q: '', b: '第三条第一項の届出', c: 1, m: '号へのメモ' },
+      // 文の頭を覚えていない、前の版のメモは今までどおり付ける
+      { id: 'legacy', k: 'provision', p: 'Mp-At_6-Pr_1', l: '第6条第1項', q: '', c: 1, m: '古いメモ' },
+      // 改正前の第2項の「市町村長は」に引いたマーカー（前後は「…ときは、」「、許可を受けて…」だった）。いまの第2項にも「市町村長は」はある
+      { id: 'shortMoved', k: 'text', p: 'Mp-At_6-Pr_2', q: '市町村長は', b: '都道府県知事又は', f: '、許可を受けて', c: 1, m: '' },
+      // 前後も合う短い語句は付ける
+      { id: 'shortSame', k: 'text', p: 'Mp-At_6-Pr_2', q: '市町村長は', b: '２', f: '、前項の公示を', c: 2, m: '' }
+    ]);
+    t.render();
+    const orphans = t.getOrphans();
+    assert.strictEqual(orphans.get('moved'), 'changed', '番号がずれて別の文になった項へのメモは「見つからない」');
+    assert(!document.querySelector('#Mp-At_6-Pr_2 .egov-ext-note-flag'), 'ずれた先の項に付箋を置かない');
+    assert(!orphans.has('same'), '同じ文の号へのメモは付ける');
+    assert(document.querySelector('#Mp-At_6-Pr_3-It_1 .egov-ext-note-flag'), '号の付箋を置く');
+    assert(!orphans.has('legacy') && document.querySelector('#Mp-At_6-Pr_1 .egov-ext-note-flag'), '文の頭を覚えていないメモは今までどおり付ける');
+    assert.strictEqual(orphans.get('shortMoved'), 'changed', '前後が合わない短い語句は、移った先の項に付けない');
+    assert(!orphans.has('shortSame') && t.getRange('shortSame').toString() === '市町村長は', '前後も合う短い語句は付ける');
+    ext.disableAnnotations();
+  });
+
   await runAsyncTest('マーカー・メモの描き直し: 書き換えの途中で消えた色はすぐ付け直し、書き換えが終わったらもう一度付け直す', async () => {
     const html = `<!DOCTYPE html><html><body><div id="provisionview">
       <div id="Mp-Ch_1-At_6-Pr_2" class="paragraph"><div class="istitle"><span class="paragraphtitle">２　</span>

@@ -173,6 +173,48 @@ window.egovExt = window.egovExt || {};
     return null;
   }
 
+  /** これより短い語句（そろえた後の字数）は、前後の文字も合うかを確かめる */
+  const SHORT_QUOTE_LENGTH = 8;
+  /** 前後の文字をこれだけ覚えているときだけ確かめる（項の頭の語句などは前が無い） */
+  const MIN_CONTEXT_LENGTH = 4;
+  /**
+   * 前後の一致度（前と後ろの合計、0〜2。変わっていなければ 2）の下限。読点など1字だけ偶然合う程度（0.1〜0.2）では足りず、
+   * 片側の半分ほどが合えば付ける（語句のすぐ前後が改正で少し変わっただけなら外さない）
+   */
+  const MIN_CONTEXT_SCORE = 0.5;
+  /** 項・号へのメモで覚えておく、その項・号の文の頭の字数 */
+  const PROVISION_HEAD_LENGTH = 20;
+
+  /**
+   * 項・号の文の頭（項・号の番号や見出しは除く。算用数字化で「一」が「(1)」になるため）
+   * @param {Element} el - 条・項・号の要素
+   * @returns {string}
+   */
+  function provisionHead(el) {
+    if (!el) return '';
+    // e-Gov の本文の文は、古い組みでは ParagraphSentence・ItemSentence など、新しい組みでは sentence
+    const sentence = Array.from(el.querySelectorAll('[class]')).find(node => {
+      const cls = typeof node.className === 'string' ? node.className : '';
+      return /sentence/i.test(cls) && !cls.includes('egov-ext-');
+    });
+    return collectSegments(sentence || el).raw.replace(/\s+/g, '').slice(0, PROVISION_HEAD_LENGTH);
+  }
+
+  /**
+   * 項・号へのメモが、覚えたときと同じ文の項・号を指しているか。
+   * 項・号へのメモは要素の ID で付けるので、改正で項が挿入されて番号がずれると、別の項に黙って付いてしまう。
+   * そのため付けたときの文の頭を b に覚えておき、合わなければ「見つからない」にする（覚えていない古いメモは確かめない）
+   * @param {Object} ann
+   * @param {Element} el
+   * @returns {boolean}
+   */
+  function provisionStillMatches(ann, el) {
+    if (!ann.b) return true;
+    const stored = normalize(ann.b);
+    if (!stored) return true;
+    return normalize(provisionHead(el)).startsWith(stored);
+  }
+
   /** a の末尾と b の先頭（tail=true なら a の先頭と b の末尾）がどれだけ重なるか */
   function overlapScore(stored, actual, fromEnd) {
     if (!stored || !actual) return 0;
@@ -231,12 +273,19 @@ window.egovExt = window.egovExt || {};
     const f = getNorm(ann.f);
     let best = positions[0];
     let bestScore = -Infinity;
+    let bestContext = 0;
     positions.forEach(pos => {
       const before = map.norm.slice(Math.max(0, pos - b.length), pos);
       const after = map.norm.slice(pos + q.length, pos + q.length + f.length);
-      const score = overlapScore(b, before, true) + overlapScore(f, after, false) - Math.abs(pos - (ann.o || 0)) / 100000;
-      if (score > bestScore) { bestScore = score; best = pos; }
+      const context = overlapScore(b, before, true) + overlapScore(f, after, false);
+      const score = context - Math.abs(pos - (ann.o || 0)) / 100000;
+      if (score > bestScore) { bestScore = score; best = pos; bestContext = context; }
     });
+    // 「市町村長は」のような短い決まり文句は、改正で項がずれると、移った先の別の項でも見つかってしまう。
+    // 短い語句で、覚えた前後の文字が前にも後ろにもほとんど合わないときは、付けずに「見つからない」にする
+    if (q.length < SHORT_QUOTE_LENGTH && (b.length + f.length) >= MIN_CONTEXT_LENGTH && bestContext < MIN_CONTEXT_SCORE) {
+      return null;
+    }
 
     const start = domPointAt(segs, map.rawStart[best], false);
     const end = domPointAt(segs, map.rawEnd[best + q.length - 1], true);
@@ -331,7 +380,11 @@ window.egovExt = window.egovExt || {};
     annotations.forEach(ann => {
       const el = document.getElementById(ann.p) || (resolveTarget ? resolveTarget(ann.p) : null);
       if (!el) { orphans.set(ann.id, 'missing'); return; }
-      if (ann.k === 'provision') { flags.push([el, ann]); return; }
+      if (ann.k === 'provision') {
+        if (!provisionStillMatches(ann, el)) { orphans.set(ann.id, 'changed'); return; }
+        flags.push([el, ann]);
+        return;
+      }
       const range = findAnnotationRangeWithCache(ann, el, elCache, normCache);
       if (!range) { orphans.set(ann.id, 'changed'); return; }
       rangesById.set(ann.id, range);
@@ -613,7 +666,8 @@ window.egovExt = window.egovExt || {};
       window.getSelection().removeAllRanges();
       hideToolbar();
       if (existing) { openCard(existing, info.rect, { focusMemo: true }); return; }
-      const ann = { id: ext.newAnnotationId(), k: 'provision', p: info.provisionEl.id, l: provisionLabel(info.provisionEl), q: '', c: 1, m: '' };
+      // b には、その項・号の文の頭を覚える（改正で番号がずれたとき、別の項・号に付けないため）
+      const ann = { id: ext.newAnnotationId(), k: 'provision', p: info.provisionEl.id, l: provisionLabel(info.provisionEl), q: '', b: provisionHead(info.provisionEl), c: 1, m: '' };
       // 項・号へのメモは、何か書いたときに保存する（空のまま閉じたら残さない）
       openCard(ann, info.rect, { focusMemo: true, unsaved: true });
     }
@@ -1072,6 +1126,7 @@ window.egovExt = window.egovExt || {};
     closeCard,
     render: () => render(),
     getOrphans: () => orphans,
+    provisionHead,
     getRange: (id) => rangesById.get(id),
     setState: (lawId, list) => { currentLawId = lawId; annotations = list; enabled = true; }
   };

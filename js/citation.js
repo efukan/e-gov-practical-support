@@ -52,6 +52,17 @@ window.egovExt = window.egovExt || {};
   ext.citationXmlCache = new Map();
 
   /**
+   * 法令 XML の控えの上限（件）。1件が数 MB〜十数 MB の文字から作った Document なので、ページにいる間ためこまない
+   */
+  ext.CITATION_XML_CACHE_MAX = 3;
+
+  /**
+   * 法令 XML の取得中 Promise（キー: citationXmlCache と同じ `${lawId}:${asof}`）
+   * @type {Map<string, Promise<Document|null>>}
+   */
+  const xmlInFlight = new Map();
+
+  /**
    * e-Gov への問い合わせの時間切れ（ms）。返事が止まると「読み込み中」のまま残り、取得中の印にも後のホバーが
    * 相乗りし続けて、ページを読み直すまで取り直せなかった。時間切れでも自分からは取り直さない（取り直すのは、
    * プレビューならマウスを乗せ直したとき、被引用の一覧なら FAILURE_RETRY_MS が過ぎた後に本文が描き足されたとき）。
@@ -822,10 +833,21 @@ window.egovExt = window.egovExt || {};
       return;
     }
 
-    // 2. キャッシュが無い場合、ローディング表示をセットして表示予約
+    // 2. キャッシュが無い場合、ローディング表示をセットして表示予約。
+    // 問い合わせは、表示の待ち（showDelay）が済んでプレビューを実際に出すときに始める。一覧の上をなぞって
+    // 通り過ぎただけの行（待ちの間に離れた行）には問い合わせない
     const loadingFrag = createLoadingView(lawName, path, link.href);
-    ext.citationPreviewTooltip.show(link, loadingFrag, false);
+    ext.citationPreviewTooltip.show(link, () => {
+      populateLinkPreview(link, lawId, objectId, parentTitle, lawName, path, enforcementDate);
+      return loadingFrag;
+    }, false);
+  }
 
+  /**
+   * 被引用リンクのプレビューの中身を取得し、まだそのリンクを見ていれば差し替える
+   * @param {HTMLAnchorElement} link
+   */
+  async function populateLinkPreview(link, lawId, objectId, parentTitle, lawName, path, enforcementDate) {
     // 3. データを非同期取得（先行通信があれば重複リクエストせず自動相乗り）
     try {
       const previewDOM = await getOrFetchArticlePreview(lawId, objectId, parentTitle, lawName, path, enforcementDate);
@@ -875,9 +897,31 @@ window.egovExt = window.egovExt || {};
     const cacheKey = `${lawId}:${asof}`;
 
     if (ext.citationXmlCache.has(cacheKey)) {
-      return ext.citationXmlCache.get(cacheKey);
+      // 使った順に並べ直す（上限を超えたら古く使ったものから捨てる）
+      const cachedDoc = ext.citationXmlCache.get(cacheKey);
+      ext.citationXmlCache.delete(cacheKey);
+      ext.citationXmlCache.set(cacheKey, cachedDoc);
+      return cachedDoc;
     }
+    // 同じ法令の XML を取っている最中なら相乗りする（先読みの5件が同じ法令の XML 全体を並行に取っていた）
+    if (xmlInFlight.has(cacheKey)) {
+      return xmlInFlight.get(cacheKey);
+    }
+    const p = fetchLawXmlDocumentUncached(lawId, asof, cacheKey);
+    xmlInFlight.set(cacheKey, p);
+    const clear = () => { if (xmlInFlight.get(cacheKey) === p) xmlInFlight.delete(cacheKey); };
+    p.then(clear, clear);
+    return p;
+  }
 
+  /**
+   * fetchLawXmlDocument の本体（控えと取得中の相乗りは呼び出し元が見る）
+   * @param {string} lawId
+   * @param {string} asof - YYYY-MM-DD または ''
+   * @param {string} cacheKey
+   * @returns {Promise<Document|null>}
+   */
+  async function fetchLawXmlDocumentUncached(lawId, asof, cacheKey) {
     const url = asof
       ? `https://laws.e-gov.go.jp/api/2/law_file/xml/${encodeURIComponent(lawId)}?asof=${encodeURIComponent(asof)}`
       : `https://laws.e-gov.go.jp/api/2/law_file/xml/${encodeURIComponent(lawId)}`;
@@ -893,6 +937,9 @@ window.egovExt = window.egovExt || {};
         return null;
       }
       ext.citationXmlCache.set(cacheKey, doc);
+      while (ext.citationXmlCache.size > ext.CITATION_XML_CACHE_MAX) {
+        ext.citationXmlCache.delete(ext.citationXmlCache.keys().next().value);
+      }
       return doc;
     } catch (e) {
       // 時間切れは呼び出し元へ伝え、「取得できませんでした」でなく時間切れと出す

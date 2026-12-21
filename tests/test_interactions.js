@@ -4220,6 +4220,103 @@ async function check(name, fn) {
     return '失敗した条文・空の版の一覧は1回だけ';
   });
 
+  // 2026-12-20 の一覧の不具合9: 被引用の一覧の上を通るだけで問い合わせない。同じ法令の XML 全体を並行に何度も取らず、ためこまない
+  await check('被引用の一覧: 行の上を通り過ぎるだけでは問い合わせず、プレビューを出すときに初めて問い合わせる', async () => {
+    const html = '<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody">'
+      + '<div class="_div_Article" id="Mp-At_1"><div class="_div_ArticleTitle"><span>第一条</span></div></div>'
+      + '</div></div></body></html>';
+    const { window, ext } = await createTestEnv(html);
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    let textCalls = 0;
+    window.fetch = async (url, opts) => {
+      if (url.includes('SelectLawRevisionData')) {
+        return { ok: true, json: async () => ({ result: { revision_list: [{ law_data_id: 'x_01', subRevision: '0', IsCurrentEnforcement: true }] } }) };
+      }
+      if (url.includes('SelectInyoLawData')) {
+        return { ok: true, json: async () => ({ result: { success: true, inyo_data: [] } }) };
+      }
+      if (url.includes('SelectInyoLawTextData')) {
+        textCalls++;
+        const objectID = JSON.parse(opts.body).objectID;
+        const n = objectID.replace(/\D/g, '');
+        return {
+          ok: true,
+          json: async () => ({ result: { success: true, inyo_text_data: { isHTML: false, LawTitle: '引用法', InyoResult_array: [{
+            ObjectId: '#' + objectID, Type: 'Article',
+            Content: { ArticleTitle: `第${n}条`, Paragraph: [{ ParagraphNum: '', ParagraphSentence: { Sentence: [{ '#text': `引用法第${n}条の本文。` }] } }] }
+          }] } } })
+        };
+      }
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+    await ext.enableCitations();
+    const doc = window.document;
+    ext.attachTooltip(ext.citationTooltip);
+    const links = [];
+    for (let i = 1; i <= 8; i++) {
+      const a = doc.createElement('a');
+      a.className = 'egov-ext-citation-link';
+      a.href = `https://laws.e-gov.go.jp/law/999AC00000000${20 + i}#Mp-At_${i}`;
+      a.dataset.lawId = `999AC00000000${20 + i}`;
+      a.dataset.objectId = `Mp-At_${i}`;
+      a.dataset.lawName = '引用法';
+      a.dataset.path = `第${i}条`;
+      a.textContent = `引用法第${i}条`;
+      ext.citationTooltip.el.appendChild(a);
+      links.push(a);
+    }
+    // 一覧を縦になぞる（1行 30ms ずつ通り過ぎる）
+    for (let i = 0; i < links.length - 1; i++) {
+      links[i].dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 30));
+      links[i].dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true, relatedTarget: links[i + 1] }));
+    }
+    await new Promise(r => setTimeout(r, 400));
+    if (textCalls !== 0) throw new Error(`通り過ぎただけの行に ${textCalls} 回問い合わせました`);
+
+    // 最後の行に留まると、プレビューを出すときに1回だけ問い合わせ、中身が入る
+    const last = links[links.length - 1];
+    last.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true }));
+    await new Promise(r => setTimeout(r, 400));
+    if (textCalls !== 1) throw new Error(`留まった行への問い合わせが ${textCalls} 回（期待 1 回）`);
+    const shown = ext.citationPreviewTooltip.el.textContent || '';
+    if (!ext.citationPreviewTooltip.el.classList.contains('visible') || !shown.includes('引用法第8条の本文')) {
+      throw new Error(`プレビューの中身が入っていません: ${shown}`);
+    }
+    return `通り過ぎた 7 行は 0 回、留まった行で 1 回`;
+  });
+
+  await check('法令 XML: 同じ法令を並行に頼まれても1回だけ取り、控えは上限を超えてためない', async () => {
+    const { window, ext } = await createTestEnv('<!DOCTYPE html><html><body><div class="main-content"><div class="LawBody"></div></div></body></html>');
+    ext.settings = Object.assign({}, ext.DEFAULT_SETTINGS, { global: true, citation: true });
+    const xmlCalls = [];
+    window.fetch = async (url) => {
+      if (url.includes('law_file/xml')) {
+        xmlCalls.push(url);
+        await new Promise(r => setTimeout(r, 20));
+        return { ok: true, text: async () => '<Law><LawBody><LawTitle>試験法</LawTitle><MainProvision><Article Num="1"><ArticleTitle>第一条</ArticleTitle></Article></MainProvision></LawBody></Law>' };
+      }
+      return { ok: false };
+    };
+    global.fetch = window.fetch;
+    const { fetchLawXmlDocument } = ext._testCitation;
+    const docs = await Promise.all(Array.from({ length: 5 }, () => fetchLawXmlDocument('999AC0000000030', '')));
+    if (xmlCalls.length !== 1) throw new Error(`同じ法令の XML を ${xmlCalls.length} 回取りました（期待 1 回）`);
+    if (docs.some(d => d !== docs[0]) || !docs[0]) throw new Error('相乗りした呼び出しに同じ Document が返っていません');
+    await fetchLawXmlDocument('999AC0000000030', '');
+    if (xmlCalls.length !== 1) throw new Error('控えにあるのに取り直しました');
+
+    for (const id of ['999AC0000000031', '999AC0000000032', '999AC0000000033']) {
+      await fetchLawXmlDocument(id, '');
+    }
+    if (ext.citationXmlCache.size > ext.CITATION_XML_CACHE_MAX) {
+      throw new Error(`XML の控えが ${ext.citationXmlCache.size} 件（上限 ${ext.CITATION_XML_CACHE_MAX}）`);
+    }
+    if (ext.citationXmlCache.has('999AC0000000030:')) throw new Error('いちばん古く使った控えが残っています');
+    return `並行 5 回で取得 1 回、控え ${ext.citationXmlCache.size} 件`;
+  });
+
   // ==========================================
   // 括弧・接続詞の Highlight 方式（CSS Custom Highlight API）
   // ==========================================

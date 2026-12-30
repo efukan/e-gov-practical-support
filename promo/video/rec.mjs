@@ -5,6 +5,8 @@
 // 動画の動きの大半はカメラの寄り引きとカーソルの移動（compose.html が描く）。静止画なら 2 倍の解像度で撮れ、寄っても字がにじまない。
 // 状態の間は compose.html で溶かしてつなぐ。**画面の中身はすべて本物の拡張が e-Gov のページに出したもの**（作り物の画面は使わない）
 //
+// サムネイル（thumb.mjs）用：DPR=4 REC=rec-thumb node rec.mjs tidy （字を大きく置くので 4 倍で撮る）
+//
 // 画面の大きさは 1360×800（CSS px）を 2 倍で撮る。1320 px 以上で右上の切り替えボタンが全部（被引用・参照元も）並ぶ
 import { mkdirSync, cpSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -13,7 +15,7 @@ import { launch, sleep } from './lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '../..');
-export const VW = 1360, VH = 800, DPR = 2;
+export const VW = 1360, VH = 800, DPR = Number(process.env.DPR ?? 2);
 const ALL = ['tidy', 'ref', 'def', 'cite', 'deleg'];
 const want = process.argv.slice(2).length ? process.argv.slice(2) : ALL;
 
@@ -129,7 +131,8 @@ const tipHead = `(() => { const t = [...document.querySelectorAll('.egov-ext-tip
 const elRect = (js) => `(() => { const el = ${js}; if (!el) return null; const b = el.getBoundingClientRect(); return { x: b.left, y: b.top, w: b.width, h: b.height }; })()`;
 
 // ------------------------------------------------------------------
-const OUT = `${HERE}/out/rec`;
+const REC = process.env.REC ?? 'rec';   // 置き場所（out/ の中の名前）。サムネイル用に撮るときに替えて、動画の素材を上書きしない
+const OUT = `${HERE}/out/${REC}`;
 async function scene(key, fn) {
   const dir = `${OUT}/${key}`;
   rmSync(dir, { recursive: true, force: true });
@@ -140,7 +143,7 @@ async function scene(key, fn) {
   const shot = async (note) => {
     await sleep(700);   // ポップアップの出入り（0.2 秒ほどの透明度の移り）が終わるまで
     const s = await page.send('Page.captureScreenshot', { format: 'png' });
-    const file = `rec/${key}/${String(shots.length).padStart(2, '0')}.png`;
+    const file = `${REC}/${key}/${String(shots.length).padStart(2, '0')}.png`;
     writeFileSync(`${HERE}/out/${file}`, Buffer.from(s.result.data, 'base64'));
     shots.push({ file, cursor: [...cursor], note });
     console.log(`  ${key} ${shots.length - 1}: ${note}（カーソル ${cursor.map(Math.round).join(',')}）`);

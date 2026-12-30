@@ -14,6 +14,7 @@ Chrome ウェブストアの掲載ページに載せる動画の作り方（2026
 | `compose.mjs` | 組む道具。`compose.html` を Chrome で 1 コマずつ撮り、音を合成して ffmpeg でつなぐ。`FRAMES=120,600` で、そのコマだけ PNG で撮る（確かめ用） |
 | `spec-video.json` | 組み方（場面の文言・色・一字、状態の出る時刻、カーソルの動き、押す時刻、語の枠、カメラのキー、締めの画面） |
 | `motion.py` | 動きの量を測る（場面ごとの、止まっているコマの割合・0.5 秒以上止まる区間・動きの山の数）。`python3 -I motion.py out/egov-himotoki-promo.mp4 out/tl-egov-himotoki-promo.js` |
+| `thumb.html`・`thumb.mjs` | YouTube のサムネイル（`thumbnail.jpg`。1280×720）を作る。小さいので出来も git に入れる |
 | `explore.mjs` | 下見（法令を開いて画面写真と式の結果を出す）。場面の選び方を決めるときだけ使う |
 
 道具：Node 22 以降・ffmpeg・Google Chrome・python3 と numpy（音）。書体（BIZ UDPゴシック・しっぽり明朝）と音（`music.py`）は**法令ひもときのものを使う**
@@ -23,6 +24,13 @@ Chrome ウェブストアの掲載ページに載せる動画の作り方（2026
 cd promo/video
 node rec.mjs                 # out/rec/{tidy,ref,def,cite,deleg}/NN.png と .json（e-Gov と委任先の読み込みを待つので数分）
 node compose.mjs             # out/egov-himotoki-promo.mp4
+```
+
+サムネイルは、字を大きく置くので最初の場面だけ 4 倍で撮り直してから作る（`out/rec-thumb` に撮るので、動画の素材は上書きしない）：
+
+```bash
+DPR=4 REC=rec-thumb node rec.mjs tidy
+node thumb.mjs               # thumbnail.jpg
 ```
 
 照合のコア（`js/vendor/delegation_core.js`）が空の版だと、委任先の場面が撮れない（`npm run sync:delegation`）。
@@ -112,5 +120,5 @@ Chrome ウェブストア：https://chromewebstore.google.com/detail/mpanmbfnofa
 | 収益化 | しない | 音楽は自作なので、著作権の申し立てで広告が付くことも無い |
 | カテゴリ | 科学と技術 | |
 | タグ | e-Gov法令ひもとき, e-Gov法令検索, Chrome拡張機能, 法令, 条文, 建築基準法, 施行令, 委任, 定義語 | |
-| サムネイル | 自動の候補から最初のコマ（見出し「画面はそのままで、読みやすく」が最初のコマから出ている） | |
+| サムネイル | `thumbnail.jpg`（2026-12-31 に作成）。公開時は自動の候補のコマだったが、関連動画の欄の大きさ（幅 168px ほど）では見出しも条文も読めなかった。作りは同じチャンネルのショート動画の表紙（法令ひもときの `hourei-pwa-docs/short/cover.mjs`）に合わせ、紙の上に第6条の 1 行目の、拡張を入れる前と後を置いた | |
 | 字幕 | なし | 動画の中の字は画面に焼いてある。話す声は無い |

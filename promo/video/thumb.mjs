@@ -1,4 +1,4 @@
-// YouTube のサムネイル（1280×720）を作る。素材は先に撮っておく：DPR=4 REC=rec-thumb node rec.mjs tidy
+// YouTube のサムネイル（1280×720）を作る。素材は先に撮っておく：DPR=4 REC=rec-thumb node rec.mjs thumb
 //   node thumb.mjs     … 出来は thumbnail.jpg（YouTube の上限 2MB より十分小さい）
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { launch, sleep } from './lib.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const rec = readFileSync(`${HERE}/out/rec-thumb/tidy.json`, 'utf8');
+const rec = readFileSync(`${HERE}/out/rec-thumb/thumb.json`, 'utf8');
 const { page } = await launch({ port: 9561, profile: `${HERE}/out/profile-thumb`, args: ['--headless=new', '--allow-file-access-from-files'] });
 await page.send('Page.enable');
 await page.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });

@@ -5,7 +5,7 @@
 // 動画の動きの大半はカメラの寄り引きとカーソルの移動（compose.html が描く）。静止画なら 2 倍の解像度で撮れ、寄っても字がにじまない。
 // 状態の間は compose.html で溶かしてつなぐ。**画面の中身はすべて本物の拡張が e-Gov のページに出したもの**（作り物の画面は使わない）
 //
-// サムネイル（thumb.mjs）用：DPR=4 REC=rec-thumb node rec.mjs tidy （字を大きく置くので 4 倍で撮る）
+// サムネイル（thumb.mjs）用：DPR=4 REC=rec-thumb node rec.mjs thumb （字を大きく置くので 4 倍で撮る）
 //
 // 画面の大きさは 1360×800（CSS px）を 2 倍で撮る。1320 px 以上で右上の切り替えボタンが全部（被引用・参照元も）並ぶ
 import { mkdirSync, cpSync, rmSync, existsSync, writeFileSync } from 'node:fs';
@@ -211,6 +211,22 @@ const SCENES = {
     await waitFor(tipReady, 30000, '定義のポップアップ');
     marks.head = await ev(tipHead);
     await shot('定義が出た');
+  },
+  // サムネイル用（動画には使わない。名前を挙げたときだけ撮る）：第6条の頭の「建築主」にマウスを乗せる。語のすぐ下に、短い定義が全部入って開く
+  async thumb({ shot, marks }) {
+    await open('https://laws.e-gov.go.jp/law/325AC0000000201#Mp-Ch_1-At_6');
+    await setSettings({ ...DEFAULTS, citation: false, backref: false });   // 条名と本文の間のボタンを出さない（小さくて読めず、語が右へずれる）
+    await open('https://laws.e-gov.go.jp/law/325AC0000000201#Mp-Ch_1-At_6');
+    await align('Mp-Ch_1-At_6', 150);
+    marks.article = await ev(textRect('Mp-Ch_1-At_6', '第６条'));
+    const r = await ev(hlRect('egov-def-word', 'Mp-Ch_1-At_6', '建築主'));
+    if (!r) throw new Error('「建築主」の印が見つかりません');
+    marks.word = r;
+    await move(r.x + r.w * 0.5, r.y + r.h * 0.6);
+    await waitFor(tipReady, 30000, '定義のポップアップ');
+    marks.tip = await ev(elRect(`[...document.querySelectorAll('.egov-ext-tip.visible')].pop()`));
+    await shot('定義が出た');
+    await setSettings(DEFAULTS);
   },
   // 4. 被引用：第6条の「引用」にマウスを乗せ、一覧の行にマウスを乗せて本文を横に出す
   async cite({ shot, marks }) {

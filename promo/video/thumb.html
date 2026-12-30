@@ -11,14 +11,14 @@ html, body { margin: 0; }
 #gl { position: absolute; font: 700 480px/1 M; color: rgba(255,255,255,.07); }
 .br { display: flex; align-items: center; gap: .36em; font: 700 78px/1 G; letter-spacing: .04em; white-space: nowrap; }
 .br img { width: 1.4em; height: 1.4em; border-radius: 50%; } .br span span { font-family: M; letter-spacing: .1em; }
-.pic { position: absolute; background: #fff; overflow: hidden; } /* 画面は紙の内側に余白を取って置き、3 行で切る。右は白へ溶かして、字が縁で切れて見えないようにする */
-.in { position: absolute; left: 56px; right: 0; top: 52px; height: 258px; overflow: hidden; -webkit-mask-image: linear-gradient(to left, transparent 0, #000 150px); } .in img { position: absolute; }
+.pic { position: absolute; background: #fff; overflow: hidden; } /* 画面は紙の内側に余白を取って置く。右と、ポップアップの下は白へ溶かす（字が縁で切れて見えず、余白が残る） */
+.in { position: absolute; left: 48px; right: 0; top: 52px; bottom: 0; overflow: hidden; -webkit-mask-image: linear-gradient(to left, transparent 0, #000 70px), linear-gradient(to bottom, #000 252px, transparent 296px); -webkit-mask-composite: source-in; } .in img { position: absolute; }
 #gl { right: -30px; top: -90px; }
 .br { position: absolute; left: 80px; top: 58px; } #h { position: absolute; left: 84px; top: 193px; font: 700 62px/1.3 M; letter-spacing: .05em; white-space: nowrap; } #h i { font-style: normal; margin-right: -.4em; }
 .pic { left: 84px; right: 0; top: 338px; bottom: 0; border-radius: 14px 0 0 0; box-shadow: 0 24px 60px rgba(5,12,30,.38); }</style></head><body><div id="s"><div id="dots"></div><div id="gl">読</div><div class="br"><img src="../../icons/icon.svg" alt=""><span>e-Gov <span>法令ひもとき</span></span></div><div id="h">条文を<i>、</i>その場で読み解く</div><div class="pic"><div class="in"></div></div></div><script>
 // 画面の置き方：第６条の頭からのずれ（CSS px）と倍率
-window.show = async (rec) => { const [X, Y, z] = [0, -23, 2.45]; const m = rec.marks.horizontal, e = document.querySelector('.in'), i = new Image();
-  i.src = 'out/' + rec.shots[4].file; await i.decode();
+window.show = async (rec) => { const [X, Y, z] = [0, 0, 2.1]; const m = rec.marks.article, e = document.querySelector('.in'), i = new Image();
+  i.src = 'out/' + rec.shots[0].file; await i.decode();
   Object.assign(i.style, { width: rec.VW * z + 'px', left: -(m.x + X) * z + 'px', top: -(m.y + Y) * z + 'px' }); e.appendChild(i);
   await Promise.all(['G', 'M'].map((f) => document.fonts.load('700 80px ' + f, document.body.innerText)));
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return true; };

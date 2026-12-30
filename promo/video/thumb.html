@@ -1,46 +1,24 @@
-<!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><title>YouTube のサムネイル（e-Gov法令ひもとき）</title>
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><title>YouTube のサムネイル（e-Gov法令ひもとき）</title>
 <style>
-/* thumb.mjs が撮る（1280×720）。作りはショート動画の表紙（法令ひもときのリポジトリの hourei-pwa-docs/short/cover.mjs）に合わせる：
-   小さな一言（ゴシック）・大きな見出し（明朝）・少し傾けた紙。地の色は宣伝動画の最初の場面と同じ紺。
-   紙の上の条文は、本物の拡張が e-Gov のページに出したもの（out/rec-thumb）を切り出して置く。
-   右下（x 1130〜・y 640〜）は YouTube が再生時間を重ねるので、読ませる字を置かない */
+/* thumb.mjs が撮る（1280×720）。宣伝動画の色と印のまま、見出しと本物の画面だけを置く。
+   1 案目（傾けた紙・金色の札・矢印・画面いっぱいの見出し）は「サムネ感が強すぎる」と言われてやめた（2026-12-31 利用者）。飾りを足さない。
+   条文は、本物の拡張が e-Gov のページに出したもの（out/rec-thumb）。右下は YouTube が再生時間を重ねるので、読ませる字を置かない */
 @font-face { font-family: 'G'; font-weight: 700; src: url('out/fonts/BIZUDPGothic-Bold.woff2') format('woff2'); }
 @font-face { font-family: 'M'; font-weight: 700; src: url('out/fonts/ShipporiMincho-Bold.woff2') format('woff2'); }
 html, body { margin: 0; }
 #s { position: relative; width: 1280px; height: 720px; overflow: hidden; background: #1042a4; color: #fff; }
-#dots { position: absolute; inset: 0; background-image: radial-gradient(rgba(255,255,255,.11) 1.2px, transparent 1.6px); background-size: 16px 16px; }
-#gl { position: absolute; right: -40px; top: -130px; font: 700 620px/1 M; color: rgba(255,255,255,.085); }
-#k { position: absolute; left: 64px; top: 40px; display: flex; align-items: center; gap: 16px; font: 700 40px/1 G; letter-spacing: .03em; }
-#k img { width: 60px; height: 60px; border-radius: 50%; }
-#k span span { font-family: M; letter-spacing: .08em; }
-#k em { font: 700 27px/1 G; color: #1042a4; background: #f0c05a; border-radius: 8px; padding: 10px 14px; margin-left: 8px; letter-spacing: .02em; }
-#h { position: absolute; left: 60px; top: 126px; font: 700 142px/1.15 M; letter-spacing: 0; white-space: nowrap; text-shadow: 0 3px 8px rgba(0,0,0,.18); }
-#h i { font-style: normal; margin-right: -.52em; }
-#p { position: absolute; left: 44px; top: 324px; width: 1192px; height: 342px; background: #faf7ee; border-radius: 16px; transform: rotate(-1.2deg); box-shadow: 0 18px 44px rgba(5,12,30,.4); }
-.row { position: absolute; left: 36px; width: 1120px; overflow: hidden; }
-.row img { position: absolute; mix-blend-mode: multiply; }
-#ar { position: absolute; left: 50%; top: 156px; margin-left: -26px; border: 26px solid transparent; border-top: 28px solid #f0a92c; border-bottom: 0; }
-</style></head><body>
-<div id="s"><div id="dots"></div><div id="gl">読</div>
-  <div id="k"><img src="../../icons/icon.svg" alt=""><span>e-Gov <span>法令ひもとき</span></span><em>Chrome 拡張機能</em></div>
-  <div id="h">条文が<i>、</i>読みやすく</div>
-  <div id="p"><div class="row" id="a"></div><div id="ar"></div><div class="row" id="b"></div></div>
-</div>
-<script>
-// 切り出す所（画面の CSS px）：第６条の 1 行目の頭から「第２号」まで
-window.show = async (rec) => {
-  const m = rec.marks.horizontal, X = m.x - 1, W = 305.5, Y = m.y - 2.5, H = 25.5, z = 1120 / W;
-  for (const [id, n, top] of [['a', 0, 49], ['b', 4, 211]]) {
-    const e = document.getElementById(id), i = new Image();
-    i.src = 'out/' + rec.shots[n].file;
-    await i.decode();
-    Object.assign(e.style, { top: top + 'px', height: H * z + 'px' });
-    Object.assign(i.style, { width: rec.VW * z + 'px', left: -X * z + 'px', top: -Y * z + 'px' });
-    e.appendChild(i);
-  }
+#dots { position: absolute; inset: 0; background-image: radial-gradient(rgba(255,255,255,.11) 1px, transparent 1.4px); background-size: 14px 14px; }
+#gl { position: absolute; font: 700 480px/1 M; color: rgba(255,255,255,.07); }
+.br { display: flex; align-items: center; gap: .5em; font: 700 28px/1 G; letter-spacing: .04em; white-space: nowrap; }
+.br img { width: 1.75em; height: 1.75em; border-radius: 50%; } .br span span { font-family: M; letter-spacing: .1em; }
+.pic { position: absolute; background: #fff; overflow: hidden; } .pic img { position: absolute; }
+#gl { right: -30px; top: -90px; }
+.br { position: absolute; left: 84px; top: 74px; } #h { position: absolute; left: 80px; top: 154px; font: 700 84px/1.3 M; letter-spacing: .03em; white-space: nowrap; } #h i { font-style: normal; margin-right: -.4em; }
+.pic { left: 84px; right: 0; top: 344px; bottom: 0; border-radius: 14px 0 0 0; box-shadow: 0 24px 60px rgba(5,12,30,.38); }</style></head><body><div id="s"><div id="dots"></div><div id="gl">読</div><div class="br"><img src="../../icons/icon.svg" alt=""><span>e-Gov <span>法令ひもとき</span></span></div><div id="h">条文を<i>、</i>その場で読み解く</div><div class="pic"></div></div><script>
+// 画面の置き方：第６条の頭からのずれ（CSS px）と倍率
+window.show = async (rec) => { const [X, Y, z] = [-14, -31, 2.7]; const m = rec.marks.horizontal, e = document.querySelector('.pic'), i = new Image();
+  i.src = 'out/' + rec.shots[4].file; await i.decode();
+  Object.assign(i.style, { width: rec.VW * z + 'px', left: -(m.x + X) * z + 'px', top: -(m.y + Y) * z + 'px' }); e.appendChild(i);
   await Promise.all(['G', 'M'].map((f) => document.fonts.load('700 80px ' + f, document.body.innerText)));
-  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  return true;
-};
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return true; };
 </script></body></html>

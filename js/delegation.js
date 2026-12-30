@@ -692,7 +692,7 @@ window.egovExt = window.egovExt || {};
       lawMeta: { lawId: c.lawId, lawType: c.lawType },
       receipts: core.findReceipts(xmlUnits(docs[i]), aliasesFor(docs[i], opened, c))
     }));
-    const results = core.resolveCrossRefs(core.matchDelegations(phrases, 'SRC', receiptsByLaw), 'SRC', receiptsByLaw);
+    const results = core.resolveCrossRefs(core.matchDelegations(phrases, 'SRC', receiptsByLaw), 'SRC', receiptsByLaw, opened.lawNum);
     const childIndex = new Map(children.map((c, i) => [c.lawId, i]));
     const targetOf = (lawMeta, article, unit) => ({
       c: childIndex.get(lawMeta.lawId),
